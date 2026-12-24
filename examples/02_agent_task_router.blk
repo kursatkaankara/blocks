@@ -1,0 +1,96 @@
+module agent.router
+
+const MAX_TOKEN_BUDGET: Int = 10000
+
+enum StepCommand
+    intent "Typed action emitted by an autonomous AI planner"
+    SearchCode(query: Str, cost: Int)
+    ApplyPatch(block_id: Str, cost: Int)
+    RunVerification(suite: Str, cost: Int)
+    Finish(summary: Str)
+end
+
+type AgentLedger
+    intent "Tracks remaining token budget, executed step count, and tool usage counts"
+    remaining_budget: Int
+    executed_steps: Int
+    halted: Bool
+    final_note: Str
+end
+
+fn new_ledger(budget: Int) -> AgentLedger ! Str
+    intent "Initialize a bounded ledger within MAX_TOKEN_BUDGET"
+    require budget > 0 else "budget must be positive"
+    require budget <= MAX_TOKEN_BUDGET else "budget exceeds MAX_TOKEN_BUDGET"
+    ensure result.remaining_budget == budget
+    ensure not result.halted
+
+    return ok AgentLedger(remaining_budget: budget, executed_steps: 0, halted: false, final_note: "running")
+end
+
+fn charge_budget(inout ledger: AgentLedger, cost: Int) -> Unit ! Str
+    intent "Deduct token cost in place while guaranteeing non-negative budget"
+    require cost >= 0 else "cost cannot be negative"
+
+    if cost > ledger.remaining_budget
+        return err "token budget exhausted (need ${cost}, have ${ledger.remaining_budget})"
+    end
+    ledger.remaining_budget -= cost
+    ledger.executed_steps += 1
+    return ok ()
+end
+
+fn execute_step(inout ledger: AgentLedger, inout tool_counts: Map[Str, Int], cmd: StepCommand) -> Str ! Str
+    intent "Dispatch a single planner command exhaustively and update ledger + telemetry"
+
+    if ledger.halted
+        return err "agent ledger is already halted"
+    end
+    match cmd
+        case StepCommand.SearchCode(query, cost) =>
+            charge_budget(inout ledger, cost)?
+            let prev = unwrap_or(map_get(tool_counts, "search"), 0)
+            map_set(inout tool_counts, "search", prev + 1)
+            return ok "searched `${query}`"
+        case StepCommand.ApplyPatch(block_id, cost) =>
+            charge_budget(inout ledger, cost)?
+            let prev = unwrap_or(map_get(tool_counts, "patch"), 0)
+            map_set(inout tool_counts, "patch", prev + 1)
+            return ok "patched `${block_id}`"
+        case StepCommand.RunVerification(suite, cost) =>
+            charge_budget(inout ledger, cost)?
+            let prev = unwrap_or(map_get(tool_counts, "verify"), 0)
+            map_set(inout tool_counts, "verify", prev + 1)
+            return ok "verified `${suite}`"
+        case StepCommand.Finish(summary) =>
+            ledger.halted = true
+            ledger.final_note = summary
+            return ok "finished: ${summary}"
+    end
+end
+
+fn main() uses io
+    intent "Run a sample autonomous coding plan and print verified execution trace"
+
+    mut ledger = unwrap_or(new_ledger(5000), AgentLedger(remaining_budget: 0, executed_steps: 0, halted: true, final_note: "init_err"))
+    mut counts: Map[Str, Int] = #{}
+    let plan = [StepCommand.SearchCode(query: "fn:authorize", cost: 400), StepCommand.ApplyPatch(block_id: "fn:authorize", cost: 1200), StepCommand.RunVerification(suite: "auth_contracts", cost: 600), StepCommand.Finish(summary: "All capability & contract checks green")]
+    for step in plan
+        match execute_step(inout ledger, inout counts, step)
+            case ok(msg) => println("[step ${ledger.executed_steps}] ${msg} (budget=${ledger.remaining_budget})")
+            case err(e) => println("[aborted] ${e}")
+        end
+    end
+    println("Tool telemetry: ${counts}")
+end
+
+test "ledger_budget_and_exhaustive_dispatch"
+    mut ledger = unwrap_or(new_ledger(1000), AgentLedger(remaining_budget: 0, executed_steps: 0, halted: true, final_note: ""))
+    mut counts: Map[Str, Int] = #{}
+    assert is_ok(execute_step(inout ledger, inout counts, StepCommand.SearchCode("ast", 300)))
+    assert_eq(ledger.remaining_budget, 700)
+    assert_eq(map_get(counts, "search"), some 1)
+    let over = execute_step(inout ledger, inout counts, StepCommand.ApplyPatch("fn:main", 900))
+    assert is_err(over)
+    assert_eq(ledger.remaining_budget, 700)
+end

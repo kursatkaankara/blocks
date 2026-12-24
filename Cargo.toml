@@ -1,0 +1,18 @@
+[package]
+name = "blocks-lang"
+version = "0.1.0"
+edition = "2021"
+description = "Blocks (.blk) — An AI-agent-native programming language combining Python readability with Rust speed and capability safety."
+license = "MIT"
+
+[[bin]]
+name = "blocks"
+path = "src/main.rs"
+
+[lib]
+name = "blocks_lang"
+path = "src/lib.rs"
+
+[profile.release]
+opt-level = 3
+lto = "thin"

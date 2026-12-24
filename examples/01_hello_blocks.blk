@@ -1,0 +1,57 @@
+module demo.analytics
+
+type Summary
+    intent "Statistical summary of positive transaction values"
+    count: Int
+    total: Int
+    peak: Int
+    mean: Float
+end
+
+fn analyze_positive(raw: List[Int]) -> Summary ! Str
+    intent "Filter positive values and compute count, sum, peak, and mean"
+    require len(raw) > 0 else "input list must not be empty"
+    ensure result.count > 0
+    ensure result.total >= result.peak
+
+    let positives = raw |> filter(|x| x > 0)
+    if is_empty(positives)
+        return err "no positive values found"
+    end
+    let total = positives |> sum()
+    let peak = positives |> fold(0, |best, x| max(best, x))
+    let count = len(positives)
+    let mean = to_float(total) / to_float(count)
+    return ok Summary(count: count, total: total, peak: peak, mean: mean)
+end
+
+fn format_report(label: Str, raw: List[Int]) -> Str ! Str
+    intent "Produce a human-readable report using `?` error propagation"
+
+    let s = analyze_positive(raw)?
+    return ok "${label} -> count=${s.count}, total=${s.total}, peak=${s.peak}, mean=${s.mean}"
+end
+
+fn main() uses io
+    intent "Entry point: only `main` holds the `io` capability"
+
+    let dataset = [12, -4, 25, 0, 38, -9, 45]
+    match format_report("Q4 Telemetry", dataset)
+        case ok(line) => println(line)
+        case err(reason) => println("Analysis failed: ${reason}")
+    end
+end
+
+test "analyze_positive_happy_path"
+    let res = analyze_positive([10, -3, 20, 30])
+    assert is_ok(res)
+    let s = unwrap_or(res, Summary(count: 0, total: 0, peak: 0, mean: 0.0))
+    assert_eq(s.count, 3)
+    assert_eq(s.total, 60)
+    assert_eq(s.peak, 30)
+end
+
+test "analyze_positive_contract_and_error_paths"
+    assert_eq(analyze_positive([]), err "input list must not be empty")
+    assert_eq(analyze_positive([-5, 0, -1]), err "no positive values found")
+end

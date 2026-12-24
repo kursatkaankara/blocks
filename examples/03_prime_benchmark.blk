@@ -1,0 +1,67 @@
+module bench.compute
+
+fn count_primes_sieve(limit: Int) -> Int
+    intent "Sieve of Eratosthenes counting primes <= limit in pure zero-GC memory"
+    require limit >= 2 else "limit must be at least 2"
+    ensure result >= 1
+
+    mut is_prime = repeat(true, limit + 1)
+    is_prime[0] = false
+    is_prime[1] = false
+    mut p = 2
+    while p * p <= limit
+        if is_prime[p]
+            mut multiple = p * p
+            while multiple <= limit
+                is_prime[multiple] = false
+                multiple += p
+            end
+        end
+        p += 1
+    end
+    mut count = 0
+    for i in 2..=limit
+        if is_prime[i]
+            count += 1
+        end
+    end
+    return count
+end
+
+fn longest_collatz_checksum(limit: Int) -> Int
+    intent "Compute sum of Collatz stopping times for 1..=limit (CPU tight-loop benchmark)"
+    require limit >= 1
+    ensure result >= 0
+
+    mut checksum = 0
+    for start in 1..=limit
+        mut n = start
+        mut steps = 0
+        while n > 1
+            if n % 2 == 0
+                n = n / 2
+            else
+                n = 3 * n + 1
+            end
+            steps += 1
+        end
+        checksum += steps
+    end
+    return checksum
+end
+
+fn main() uses io, time
+    intent "Benchmark native compiled Blocks execution speed"
+
+    let t0 = now_ms()
+    let primes = count_primes_sieve(1000000)
+    let collatz = longest_collatz_checksum(300000)
+    let elapsed = now_ms() - t0
+    println("primes<=1_000_000: ${primes} | collatz_checksum(300_000): ${collatz} | elapsed: ${elapsed}ms")
+end
+
+test "compute_kernels_correctness"
+    assert_eq(count_primes_sieve(100), 25)
+    assert_eq(count_primes_sieve(1000), 168)
+    assert_eq(longest_collatz_checksum(10), 67)
+end

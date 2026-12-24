@@ -1,0 +1,22 @@
+module app.scene
+
+import "geometry.blk"
+
+fn total_scene_area(shapes: List[Shape]) -> Float
+    intent "Sum areas across all shapes in a scene via pipeline"
+    ensure result >= 0.0
+
+    return shapes |> map(|s| area(s)) |> sum()
+end
+
+fn main() uses io
+    let scene = [Shape.Circle(radius: 2.0), Shape.Rect(width: 5.0, height: 3.0)]
+    let total = total_scene_area(scene)
+    let dist = distance(Vec2(x: 1.0, y: 2.0), Vec2(x: 4.0, y: 6.0))
+    println("Scene total area = ${total}, anchor distance = ${dist}")
+end
+
+test "scene_composition"
+    let s = [Shape.Rect(width: 2.0, height: 3.0), Shape.Rect(width: 4.0, height: 5.0)]
+    assert_eq(total_scene_area(s), 26.0)
+end
