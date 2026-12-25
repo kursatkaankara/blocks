@@ -1,0 +1,5 @@
+ok(Node(v: 9, next: some(Node(v: 0, next: none))))
+ok(Node(v: 9, next: some(Node(v: 1, next: some(Node(v: 0, next: none))))))
+((((0)1)2)3)((((0)1)2)3)
+ok(1)
+99999 100000

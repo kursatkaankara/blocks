@@ -25,7 +25,12 @@ fn new_ledger(budget: Int) -> AgentLedger ! Str
     ensure result.remaining_budget == budget
     ensure not result.halted
 
-    return ok AgentLedger(remaining_budget: budget, executed_steps: 0, halted: false, final_note: "running")
+    return ok AgentLedger(
+        remaining_budget: budget,
+        executed_steps: 0,
+        halted: false,
+        final_note: "running",
+    )
 end
 
 fn charge_budget(inout ledger: AgentLedger, cost: Int) -> Unit ! Str
@@ -72,9 +77,17 @@ end
 fn main() uses io
     intent "Run a sample autonomous coding plan and print verified execution trace"
 
-    mut ledger = unwrap_or(new_ledger(5000), AgentLedger(remaining_budget: 0, executed_steps: 0, halted: true, final_note: "init_err"))
+    mut ledger = unwrap_or(
+        new_ledger(5000),
+        AgentLedger(remaining_budget: 0, executed_steps: 0, halted: true, final_note: "init_err"),
+    )
     mut counts: Map[Str, Int] = #{}
-    let plan = [StepCommand.SearchCode(query: "fn:authorize", cost: 400), StepCommand.ApplyPatch(block_id: "fn:authorize", cost: 1200), StepCommand.RunVerification(suite: "auth_contracts", cost: 600), StepCommand.Finish(summary: "All capability & contract checks green")]
+    let plan = [
+        StepCommand.SearchCode(query: "fn:authorize", cost: 400),
+        StepCommand.ApplyPatch(block_id: "fn:authorize", cost: 1200),
+        StepCommand.RunVerification(suite: "auth_contracts", cost: 600),
+        StepCommand.Finish(summary: "All capability & contract checks green"),
+    ]
     for step in plan
         match execute_step(inout ledger, inout counts, step)
             case ok(msg) => println("[step ${ledger.executed_steps}] ${msg} (budget=${ledger.remaining_budget})")
@@ -85,7 +98,10 @@ fn main() uses io
 end
 
 test "ledger_budget_and_exhaustive_dispatch"
-    mut ledger = unwrap_or(new_ledger(1000), AgentLedger(remaining_budget: 0, executed_steps: 0, halted: true, final_note: ""))
+    mut ledger = unwrap_or(
+        new_ledger(1000),
+        AgentLedger(remaining_budget: 0, executed_steps: 0, halted: true, final_note: ""),
+    )
     mut counts: Map[Str, Int] = #{}
     assert is_ok(execute_step(inout ledger, inout counts, StepCommand.SearchCode("ast", 300)))
     assert_eq(ledger.remaining_budget, 700)
@@ -93,4 +109,27 @@ test "ledger_budget_and_exhaustive_dispatch"
     let over = execute_step(inout ledger, inout counts, StepCommand.ApplyPatch("fn:main", 900))
     assert is_err(over)
     assert_eq(ledger.remaining_budget, 700)
+end
+
+test "every_command_is_counted_until_the_plan_finishes"
+    mut ledger = AgentLedger(remaining_budget: 100, executed_steps: 0, halted: false, final_note: "running")
+    mut counts: Map[Str, Int] = #{}
+    assert_eq(
+        execute_step(inout ledger, inout counts, StepCommand.ApplyPatch("fn:a", 10)),
+        ok "patched `fn:a`",
+    )
+    assert_eq(
+        execute_step(inout ledger, inout counts, StepCommand.RunVerification("all", 5)),
+        ok "verified `all`",
+    )
+    assert_eq(
+        execute_step(inout ledger, inout counts, StepCommand.Finish("done")),
+        ok "finished: done",
+    )
+    assert_eq(counts, #{"patch": 1, "verify": 1})
+    assert_eq(ledger.final_note, "done")
+    assert_eq(
+        execute_step(inout ledger, inout counts, StepCommand.Finish("again")),
+        err "agent ledger is already halted",
+    )
 end

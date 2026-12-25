@@ -192,22 +192,15 @@ pub fn map_json(m: &Module) -> Json {
         let deps = Json::strs(m.deps(&id));
         let mut entries = vec![
             ("id", Json::str(id.clone())),
-            ("kind", Json::str(item.kind_name())),
-            ("name", Json::str(item.name())),
             ("hash", Json::str(semantic_hash_item(item))),
             ("line", Json::Int(item.span().line as i64)),
         ];
         match item {
             Item::Const(c) => entries.push(("type", Json::str(c.ty.display()))),
             Item::Type(t) => {
-                let field = |f: &FieldDecl| {
-                    Json::obj(vec![
-                        ("name", Json::str(f.name.clone())),
-                        ("type", Json::str(f.ty.display())),
-                    ])
-                };
+                let field = |f: &FieldDecl| format!("{}: {}", f.name, f.ty.display());
                 entries.push(("intent", Json::opt_str(t.intent.as_deref())));
-                entries.push(("fields", Json::Arr(t.fields.iter().map(field).collect())));
+                entries.push(("fields", Json::strs(t.fields.iter().map(field))));
             }
             Item::Enum(e) => {
                 entries.push(("intent", Json::opt_str(e.intent.as_deref())));
@@ -218,8 +211,6 @@ pub fn map_json(m: &Module) -> Json {
                 let (direct, indirect) = m.tests_of(&id);
                 let tests = direct.iter().chain(&indirect).map(|t| format!("test:{}", t.name));
                 entries.push(("signature", Json::str(format_fn_signature(f))));
-                entries.push(("pure", Json::Bool(f.capabilities.is_empty())));
-                entries.push(("capabilities", Json::strs(f.capabilities.iter().map(|c| c.as_str()))));
                 entries.push(("intent", Json::opt_str(f.intent.as_deref())));
                 entries.push(("requires", Json::strs(requires)));
                 entries.push(("ensures", Json::strs(ensures)));
@@ -228,6 +219,8 @@ pub fn map_json(m: &Module) -> Json {
             Item::Test(_) => {}
         }
         entries.push(("deps", deps));
+        // Absent means none: an agent pays for every byte of this document.
+        entries.retain(|(_, v)| !matches!(v, Json::Null) && !matches!(v, Json::Arr(a) if a.is_empty()));
         Json::obj(entries)
     });
     Json::obj(vec![

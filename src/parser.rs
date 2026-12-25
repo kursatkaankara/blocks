@@ -35,7 +35,15 @@ pub fn parse_program_full(source: &str, file: u32) -> Result<Program, Vec<Diagno
     let bad: Vec<usize> = lex_errors.iter().map(|d| block_of(d.span)).collect();
     let mut errors: Vec<Diagnostic> = Vec::new();
     let mut repeats: Vec<(usize, usize)> = Vec::new(); // (block, further occurrences) per error
+    let mut derailed: Option<usize> = None;
     for (mut d, block) in lex_errors.into_iter().zip(bad.iter().copied()) {
+        // After an unclosed string or interpolation the rest of the block is misread.
+        if derailed == Some(block) {
+            continue;
+        }
+        if matches!(d.code, "E_LEX_UNTERMINATED_STR" | "E_LEX_INTERP") {
+            derailed = Some(block);
+        }
         let same = |(e, (b, _)): (&Diagnostic, &(usize, usize))| *b == block && e.message == d.message;
         match errors.iter().zip(&repeats).position(same) {
             Some(i) => repeats[i].1 += 1,
@@ -100,6 +108,8 @@ struct Parser {
     block_id: Option<String>,
     /// Blocks still waiting for their `end`, innermost last.
     open: Vec<OpenBlock>,
+    /// Parsing the inside of `${...}`.
+    in_interp: bool,
     /// First block whose `end` was indented as if it belonged to an outer block.
     suspect: Option<OpenBlock>,
 }
@@ -111,6 +121,7 @@ impl Parser {
             comments: comments.into(),
             pos: 0,
             errors: Vec::new(),
+            in_interp: false,
             depth: 0,
             block_id: None,
             open: Vec::new(),
@@ -1010,7 +1021,9 @@ impl Parser {
                 let start = self.advance().span;
                 let cond = self.parse_expr()?;
                 // Python's `assert cond, "message"` is accepted; `fmt` writes the canonical `else`.
-                let message = if self.eat(&TokenKind::Else) || self.eat(&TokenKind::Comma) {
+                // On a new line, `else` belongs to the enclosing `if`.
+                let same_line = self.peek().span.line == self.prev_span().line;
+                let message = if same_line && (self.eat(&TokenKind::Else) || self.eat(&TokenKind::Comma)) {
                     Some(self.parse_expr()?)
                 } else {
                     None
@@ -1655,6 +1668,7 @@ impl Parser {
                             let mut sub = Parser::new(tokens, Vec::new());
                             sub.depth = self.depth;
                             sub.block_id = self.block_id.clone();
+                            sub.in_interp = true;
                             let parsed = sub.parse_expr();
                             if sub.errors.is_empty() && !matches!(sub.peek().kind, TokenKind::Eof) {
                                 let extra = sub.peek().clone();
@@ -1812,6 +1826,14 @@ impl Parser {
     }
 
     fn parse_match_expr(&mut self) -> Option<Expr> {
+        if self.in_interp {
+            let at = self.peek().span;
+            self.report(
+                Diagnostic::error("E_INTERP_MATCH", "`match` is not allowed inside `${...}`", at)
+                    .with_hint("Compute it first: `let text = match ... end`, then write `${text}`"),
+            );
+            return None;
+        }
         self.open_block("match", self.pos);
         let start = self.advance().span; // match
         let scrutinee = self.parse_expr()?;

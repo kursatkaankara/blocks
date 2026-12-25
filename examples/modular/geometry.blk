@@ -13,7 +13,8 @@ enum Shape
 end
 
 fn area(s: Shape) -> Float
-    intent "Compute non-negative area of any 2D shape"
+    intent "Compute non-negative area of any valid 2D shape"
+    require is_valid(s)
     ensure result >= 0.0
 
     match s
@@ -35,4 +36,15 @@ test "geometry_primitives"
     let d = distance(Vec2(x: 0.0, y: 0.0), Vec2(x: 3.0, y: 4.0))
     assert_eq(d, 5.0)
     assert area(Shape.Rect(width: 4.0, height: 5.0)) == 20.0
+    assert area(Shape.Circle(radius: 0.0)) == 0.0
+    assert not is_valid(Shape.Rect(width: 1.0, height: -1.0))
+end
+
+fn is_valid(s: Shape) -> Bool
+    intent "Dimensions are non-negative"
+
+    match s
+        case Shape.Circle(r) => r >= 0.0
+        case Shape.Rect(w, h) => w >= 0.0 and h >= 0.0
+    end
 end

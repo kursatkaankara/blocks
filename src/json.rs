@@ -38,6 +38,49 @@ impl Json {
         out
     }
 
+    /// Width of the value on one line, or more than `limit` if it does not fit.
+    fn width(&self, limit: usize) -> usize {
+        let mut out = String::new();
+        self.write_inline(&mut out, limit);
+        out.len()
+    }
+
+    fn write_inline(&self, out: &mut String, limit: usize) {
+        let (open, close, len) = match self {
+            Json::Arr(items) => ('[', ']', items.len()),
+            Json::Obj(fields) => ('{', '}', fields.len()),
+            leaf => return leaf.write_pretty(out, 0),
+        };
+        out.push(open);
+        for i in 0..len {
+            if out.len() > limit {
+                return;
+            }
+            if i > 0 {
+                out.push_str(", ");
+            }
+            match self {
+                Json::Arr(items) => items[i].write_inline(out, limit),
+                Json::Obj(fields) => {
+                    write_escaped_str(out, &fields[i].0);
+                    out.push_str(": ");
+                    fields[i].1.write_inline(out, limit);
+                }
+                _ => {}
+            }
+        }
+        out.push(close);
+    }
+
+    /// Nested values that fit stay on one line: less whitespace, still readable.
+    fn write_nested(&self, out: &mut String, indent: usize) {
+        if indent + self.width(LINE) <= LINE {
+            self.write_inline(out, usize::MAX);
+        } else {
+            self.write_pretty(out, indent);
+        }
+    }
+
     fn write_pretty(&self, out: &mut String, indent: usize) {
         match self {
             Json::Null => out.push_str("null"),
@@ -58,8 +101,8 @@ impl Json {
                 }
                 out.push_str("[\n");
                 for (i, item) in items.iter().enumerate() {
-                    push_indent(out, indent + 2);
-                    item.write_pretty(out, indent + 2);
+                    push_indent(out, indent + 1);
+                    item.write_nested(out, indent + 1);
                     if i + 1 < items.len() {
                         out.push(',');
                     }
@@ -75,10 +118,10 @@ impl Json {
                 }
                 out.push_str("{\n");
                 for (i, (k, v)) in fields.iter().enumerate() {
-                    push_indent(out, indent + 2);
+                    push_indent(out, indent + 1);
                     write_escaped_str(out, k);
                     out.push_str(": ");
-                    v.write_pretty(out, indent + 2);
+                    v.write_nested(out, indent + 1);
                     if i + 1 < fields.len() {
                         out.push(',');
                     }
@@ -90,6 +133,9 @@ impl Json {
         }
     }
 }
+
+/// Nested values are kept on one line up to this width.
+const LINE: usize = 120;
 
 fn push_indent(out: &mut String, n: usize) {
     for _ in 0..n {

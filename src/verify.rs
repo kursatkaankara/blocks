@@ -255,7 +255,7 @@ impl Report {
         Json::Arr(self.tests.iter().map(one).collect())
     }
 
-    pub fn coverage_json(&self) -> Json {
+    pub fn coverage_json(&self, gaps_only: bool) -> Json {
         let one = |c: &FnCoverage| {
             Json::obj(vec![
                 ("id", Json::str(c.id.clone())),
@@ -267,11 +267,15 @@ impl Report {
                 ),
             ])
         };
-        Json::Arr(self.coverage.iter().map(one).collect())
+        Json::Arr(self.coverage.iter().filter(|c| !gaps_only || c.covered < c.total).map(one).collect())
     }
 
-    pub fn fuzz_json(&self) -> Json {
-        fuzz_json(&self.fuzz, &self.sources)
+    /// `fn:name: reason` for functions the generator could not exercise.
+    pub fn fuzz_inconclusive(&self) -> Json {
+        Json::strs(self.fuzz.iter().filter_map(|f| match &f.status {
+            FuzzStatus::Inconclusive(why) => Some(format!("{}: {why}", f.id)),
+            _ => None,
+        }))
     }
 
     /// Entries shared by `verify --json` and `patch --json`.
@@ -282,7 +286,6 @@ impl Report {
             .filter(|t| !t.passed)
             .map(|t| format!("test:{}", t.name))
             .collect();
-        let gaps = self.coverage.iter().filter(|c| c.covered < c.total).count();
         vec![
             ("ok", Json::Bool(self.ok)),
             ("stage", Json::str(self.stage)),
@@ -292,7 +295,6 @@ impl Report {
             ("tests_passed", Json::Int((self.tests.len() - failed.len()) as i64)),
             ("tests_failed", Json::strs(failed)),
             ("functions_fuzzed", Json::Int(self.fuzz.len() as i64)),
-            ("functions_with_coverage_gaps", Json::Int(gaps as i64)),
         ]
     }
 

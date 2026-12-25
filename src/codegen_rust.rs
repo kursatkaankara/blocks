@@ -24,6 +24,7 @@ pub fn emit_rust(prog: &Program, checked: &CheckedProgram) -> String {
         boxed: boxed_fields(checked),
         scopes: Vec::new(),
         olds: HashMap::new(),
+        moved: BTreeSet::new(),
         block: String::new(),
         temps: 0,
     };
@@ -143,6 +144,8 @@ struct Codegen<'a> {
     scopes: Vec<HashMap<String, Var>>,
     /// Places holding `old(...)` values, by argument span.
     olds: HashMap<SpanKey, String>,
+    /// The variable reads in `x = ...x...` that may take the old value instead of copying it.
+    moved: BTreeSet<SpanKey>,
     block: String,
     temps: usize,
 }
@@ -648,6 +651,11 @@ impl<'a> Codegen<'a> {
 
     fn assign(&mut self, target: &Expr, op: AssignOp, value: &Expr, span: Span, ind: usize) -> String {
         let p = pad(ind);
+        if let (AssignOp::Assign, ExprKind::Ident(n)) = (op, &target.kind) {
+            if self.var(n).map_or(false, |v| v.owned) {
+                self.moved.extend(last_read(value, n));
+            }
+        }
         let rhs = self.owned(value, ind);
         let t = self.ty(target);
         let mut pre = String::new();
@@ -808,7 +816,8 @@ impl<'a> Codegen<'a> {
     /// An owned value of the expression's type.
     fn owned(&mut self, e: &Expr, ind: usize) -> String {
         if let Some(p) = self.place(e, ind) {
-            return if is_copy(&self.ty(e)) { p } else { format!("{p}.clone()") };
+            let direct = is_copy(&self.ty(e)) || self.moved.contains(&e.span.key());
+            return if direct { p } else { format!("{p}.clone()") };
         }
         match &e.kind {
             ExprKind::UnitLit => "()".to_string(),
@@ -1340,6 +1349,40 @@ impl<'a> Codegen<'a> {
             other => unreachable!("built-in `{other}` has no native implementation"),
         }
     }
+}
+
+/// The only read of `name` in `value`, if it runs at most once and nothing can leave the
+/// statement for a place where the variable is still needed.
+fn last_read(value: &Expr, name: &str) -> Option<SpanKey> {
+    let (mut reads, mut has_match) = (0, false);
+    walk_expr(value, &mut |e| {
+        reads += usize::from(matches!(&e.kind, ExprKind::Ident(n) if n == name));
+        has_match |= matches!(e.kind, ExprKind::Match { .. });
+    });
+    // Arms may hold loops, `break`, or `continue`.
+    if reads != 1 || has_match {
+        return None;
+    }
+    fn find(e: &Expr, name: &str) -> Option<SpanKey> {
+        let all = |xs: &mut dyn Iterator<Item = &Expr>| xs.filter_map(|x| find(x, name)).next();
+        match &e.kind {
+            ExprKind::Ident(n) if n == name => Some(e.span.key()),
+            ExprKind::OkWrap(x) | ExprKind::ErrWrap(x) | ExprKind::SomeWrap(x) => find(x, name),
+            ExprKind::ListLit(xs) => all(&mut xs.iter()),
+            ExprKind::MapLit(xs) => all(&mut xs.iter().flat_map(|(k, v)| [k, v])),
+            ExprKind::StructInit { fields, .. } => all(&mut fields.iter().map(|(_, x)| x)),
+            ExprKind::EnumInit { args, .. } => all(&mut args.iter().map(|(_, x)| x)),
+            ExprKind::WithUpdate { base, updates } => {
+                all(&mut std::iter::once(&**base).chain(updates.iter().map(|(_, x)| x)))
+            }
+            ExprKind::Binary { lhs, rhs, .. } => find(lhs, name).or_else(|| find(rhs, name)),
+            ExprKind::IfExpr { then_expr, else_expr, .. } => {
+                find(then_expr, name).or_else(|| find(else_expr, name))
+            }
+            _ => None,
+        }
+    }
+    find(value, name)
 }
 
 fn local_name(name: &str) -> String {

@@ -312,7 +312,7 @@ fn cmd_test(rest: &[String]) {
             ("passed", Json::Int(passed as i64)),
             ("failed", Json::Int(failed as i64)),
             ("tests", r.tests_json()),
-            ("coverage", r.coverage_json()),
+            ("coverage", r.coverage_json(false)),
         ]));
     } else {
         let mut text = format!("running {} test block(s) in `{file}`...\n", r.tests.len());
@@ -409,8 +409,9 @@ fn cmd_verify(rest: &[String]) {
     if args.has("--json") {
         let mut entries = r.entries();
         entries.insert(1, ("file", Json::str(file)));
-        entries.push(("coverage", r.coverage_json()));
-        entries.push(("fuzz", r.fuzz_json()));
+        // Gaps and failures only: complete and passing functions need no action.
+        entries.push(("coverage_gaps", r.coverage_json(true)));
+        entries.push(("fuzz_inconclusive", r.fuzz_inconclusive()));
         out_json(Json::obj(entries));
     } else {
         print_report(&r);

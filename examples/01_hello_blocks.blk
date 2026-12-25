@@ -55,3 +55,8 @@ test "analyze_positive_contract_and_error_paths"
     assert_eq(analyze_positive([]), err "input list must not be empty")
     assert_eq(analyze_positive([-5, 0, -1]), err "no positive values found")
 end
+
+test "format_report"
+    assert_eq(format_report("Q1", [2, -1, 4]), ok "Q1 -> count=2, total=6, peak=4, mean=3.0")
+    assert is_err(format_report("Q1", []))
+end

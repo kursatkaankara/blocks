@@ -657,7 +657,7 @@ impl<'a> Lexer<'a> {
                                 "unclosed `${...}` interpolation inside string",
                                 span,
                             )
-                            .with_hint("Close the interpolated expression with `}` (write `\\${` for a literal `${`)"),
+                            .with_hint("Close the interpolated expression with `}` on the same line; move longer expressions into a `let` (write `\\${` for a literal `${`)"),
                         );
                         return None;
                     };
@@ -722,16 +722,18 @@ impl<'a> Lexer<'a> {
 
     /// Byte offset of the `}` closing the interpolation that starts at `self.pos` (same line only).
     fn find_interp_end(&self) -> Option<usize> {
+        self.scan_interp(self.pos)
+    }
+
+    /// From just after `${` to its `}`; nested strings may contain interpolations themselves.
+    fn scan_interp(&self, mut i: usize) -> Option<usize> {
         let mut depth = 1usize;
-        let mut in_str = false;
-        let mut i = self.pos;
-        while let Some(&b) = self.bytes.get(i) {
-            match b {
+        loop {
+            match *self.bytes.get(i)? {
                 b'\n' => return None,
-                b'\\' if in_str => i += 1,
-                b'"' => in_str = !in_str,
-                b'{' if !in_str => depth += 1,
-                b'}' if !in_str => {
+                b'"' => i = self.scan_string(i + 1)?,
+                b'{' => depth += 1,
+                b'}' => {
                     depth -= 1;
                     if depth == 0 {
                         return Some(i);
@@ -741,7 +743,20 @@ impl<'a> Lexer<'a> {
             }
             i += 1;
         }
-        None
+    }
+
+    /// From just after an opening quote to the closing one.
+    fn scan_string(&self, mut i: usize) -> Option<usize> {
+        loop {
+            match *self.bytes.get(i)? {
+                b'\n' => return None,
+                b'"' => return Some(i),
+                b'\\' => i += 1,
+                b'$' if self.bytes.get(i + 1) == Some(&b'{') => i = self.scan_interp(i + 2)?,
+                _ => {}
+            }
+            i += 1;
+        }
     }
 
     fn eat_digits(&mut self, raw: &mut String, radix: u32) {
