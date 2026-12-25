@@ -115,17 +115,38 @@ Ayrıntılar: [docs/SPEC.md](docs/SPEC.md). Ajan talimatları: [AGENTS.md](AGENT
 
 ## Kurulum ve Kullanım
 
-### Mac
+### Blocks Editor (Mac)
 
-Terminal'e yapıştır; Mac parolanı sorar:
+Program yazmak, çalıştırmak ve doğrulamak için küçük bir Mac uygulaması. Derleyici içindedir; Terminal'e de başka bir kuruluma da gerek yoktur. Terminal'e yapıştır, Mac parolanı sorar:
+
+```bash
+curl -fL -o /tmp/Blocks-Editor.pkg https://github.com/kursatkaankara/blocks/releases/latest/download/Blocks-Editor-macOS.pkg && sudo installer -pkg /tmp/Blocks-Editor.pkg -target /
+```
+
+Uygulamalar klasöründe **Blocks Editor** olarak durur, `.blk` dosyaları çift tıklayınca onda açılır.
+
+| Düğme | Kısayol | İşi |
+| :--- | :--- | :--- |
+| Çalıştır | ⌘R | Kaydeder ve çalıştırır. Program girdi beklerse alttaki satırdan yazılır; `args()` değerleri **Argümanlar** alanından gelir. |
+| Durdur | ⌘. | Çalışan programı durdurur. |
+| Doğrula | ⌘U | `blocks verify`: testler, üretilmiş girdiler, test edilmemiş yerler. Önerilen test tek tıklamayla eklenir. |
+| Onar | ⇧⌘E | Tek bir doğru karşılığı olan hataları düzeltir. |
+| Biçimlendir | ⇧⌘F | Kodu standart biçime getirir. |
+| Derle | ⌘B | Tek başına çalışan bir program oluşturur; bunun için Rust gerekir (aşağıdaki paket kurar). |
+
+Kod yazarken hatalar hemen işaretlenir, bloklar girintisi ve `end` satırıyla birlikte açılır. Bir yapay zekâ ajanı aynı dosyayı değiştirirse, sende kaydedilmemiş değişiklik yoksa pencere yeni hâlini gösterir. Kaldırmak için uygulamayı Çöp Sepeti'ne taşı.
+
+### `blocks` komutu (Mac)
+
+Terminal'de çalışmak ve yapay zekâ ajanları için. Terminal'e yapıştır; Mac parolanı sorar:
 
 ```bash
 curl -fL -o /tmp/Blocks.pkg https://github.com/kursatkaankara/blocks/releases/latest/download/Blocks-macOS.pkg && sudo installer -pkg /tmp/Blocks.pkg -target /
 ```
 
-Paketi [Releases](https://github.com/kursatkaankara/blocks/releases/latest) sayfasından indirip çift tıklayarak da kurabilirsin. Apple'a kayıtlı bir geliştirici kimliğiyle imzalı olmadığı için macOS ilk açılışta engeller: uyarıyı kapat, **Sistem Ayarları → Gizlilik ve Güvenlik** sayfasındaki **Yine de Aç** düğmesine bas.
+Her iki paketi de [Releases](https://github.com/kursatkaankara/blocks/releases/latest) sayfasından indirip çift tıklayarak kurabilirsin. Apple'a kayıtlı bir geliştirici kimliğiyle imzalı olmadıkları için macOS ilk açılışta engeller: uyarıyı kapat, **Sistem Ayarları → Gizlilik ve Güvenlik** sayfasındaki **Yine de Aç** düğmesine bas.
 
-Kurulum `blocks` komutunu ve yerel derleme için gerekenleri (yüklü değilse Rust ve Apple komut satırı araçları) kurar. Paket, `main` dalındaki her değişiklikte GitHub tarafından yeniden oluşturulur; güncellemek için aynı adımları tekrarla. Daha önce `cargo install` ile kurduysan eski komut öne geçebilir; onu `cargo uninstall blocks-lang` ile kaldır. Blocks'u tamamen kaldırmak için: `sudo rm -rf /usr/local/blocks /usr/local/bin/blocks`.
+Kurulum `blocks` komutunu ve yerel derleme için gerekenleri (yüklü değilse Rust ve Apple komut satırı araçları) kurar. Paketler, `main` dalındaki her değişiklikte GitHub tarafından yeniden oluşturulur; güncellemek için aynı adımları tekrarla. Daha önce `cargo install` ile kurduysan eski komut öne geçebilir; onu `cargo uninstall blocks-lang` ile kaldır. Blocks'u tamamen kaldırmak için: `sudo rm -rf /usr/local/blocks /usr/local/bin/blocks`.
 
 ### Kaynaktan
 
@@ -186,4 +207,5 @@ Blocks'un Rust'tan yavaş kalmasının nedeni her tam sayı işleminde taşma de
 | `src/agent.rs`, `src/fmt.rs`, `src/guide.md` | `map`, `inspect`, `audit`; biçimlendirici; dil kılavuzu |
 | `tests/` | Hata sınıfları, tipik yazım hataları (`slips.txt`), biçimlendirme, ajan döngüsü ve VM ile yerel derlemenin eşdeğerliği |
 | `examples/`, `benchmarks/` | Örnekler ve hız karşılaştırması |
-| `packaging/macos/`, `.github/workflows/` | Mac kurulum paketi ve her değişiklikte yeniden oluşturulması |
+| `editor/` | Blocks Editor (Swift, AppKit) ve gerçek pencereleri süren testleri |
+| `packaging/macos/`, `.github/workflows/` | Mac kurulum paketleri ve her değişiklikte yeniden oluşturulmaları |

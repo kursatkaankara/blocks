@@ -1,0 +1,16 @@
+#!/bin/bash
+# Tells macOS right away that .blk files belong to the editor; by itself it may notice much later.
+
+register=/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister
+app="/Applications/Blocks Editor.app"
+
+# The database belongs to the person at the screen, not to root.
+user=$(/usr/bin/stat -f %Su /dev/console)
+if [ -z "$user" ] || [ "$user" = root ] || [ "$user" = _mbsetupuser ]; then
+    user=${SUDO_USER:-}
+fi
+if [ -n "$user" ] && [ "$user" != root ]; then
+    /bin/launchctl asuser "$(/usr/bin/id -u "$user")" /usr/bin/sudo -u "$user" -H "$register" -f "$app"
+fi
+
+exit 0

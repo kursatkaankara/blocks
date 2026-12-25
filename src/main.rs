@@ -21,15 +21,17 @@ use blocks_lang::span::SourceMap;
 use blocks_lang::verify::{fuzz_json, verify_module, verify_path, Report, VerifyOptions};
 
 const USAGE: &str = "\
-Blocks (`blocks`) v0.3.0 — a small, strict, compiled language built for AI edit loops
+Blocks (`blocks`) v0.4.0 — a small, strict, compiled language built for AI edit loops
 
 USAGE:
   blocks run <file.blk> [--native] [--deny <cap>] [-- <args...>]
       Execute a program (VM by default, native machine code with `--native`)
   blocks build <file.blk> [-o <binary>]
       Compile to a standalone optimized executable (needs `rustc`)
-  blocks check <file.blk> [--json]
+  blocks check <file.blk> [--stdin] [--json]
       Types, exclusivity (`inout`), capabilities (`uses`), exhaustiveness, unused results
+      (`--stdin`, also for `fix` and `fmt`: read the text from stdin as if it were saved at
+      <file.blk>, and print the result instead of writing it; for editors)
   blocks test <file.blk> [--json]
       Run all `test` blocks with contracts enabled; reports uncovered lines
   blocks fuzz <file.blk> [fn:name] [--json]
@@ -37,9 +39,9 @@ USAGE:
   blocks verify <file.blk> [--strict] [--no-fuzz] [--json]
       check + test + fuzz + coverage + pinning in one report with a single `next_action`
       (`--strict` also fails on warnings: untested code, changes that no test would notice)
-  blocks fix <file.blk> [--dry-run] [--json]
+  blocks fix <file.blk> [--dry-run | --stdin] [--json]
       Repair mistakes that have a single sensible correction (`&&`, `xs.len()`, a missing `inout`, ...)
-  blocks fmt <file.blk> [--write | --check]
+  blocks fmt <file.blk> [--write | --check | --stdin]
       Print, write, or check the canonical format
 
 FOR AGENTS AND REVIEWERS:
@@ -175,6 +177,18 @@ fn open(file: &str, as_json: bool) -> Module {
     Module::open(Path::new(file)).unwrap_or_else(|f| fail(&f, as_json))
 }
 
+/// The text to work on: the file itself, or with `--stdin` what an editor has not saved yet.
+fn read_source(args: &Args, file: &str, as_json: bool) -> String {
+    if args.has("--stdin") {
+        let mut s = String::new();
+        return match std::io::stdin().read_to_string(&mut s) {
+            Ok(_) => s,
+            Err(e) => fail_message(&format!("failed to read the source from stdin: {e}"), as_json),
+        };
+    }
+    fs::read_to_string(file).unwrap_or_else(|e| fail_message(&format!("failed to read `{file}`: {e}"), as_json))
+}
+
 fn main() {
     // Deeply nested programs need more stack than the main thread has.
     on_big_stack(cli);
@@ -220,10 +234,15 @@ fn cli() {
 }
 
 fn cmd_check(rest: &[String]) {
-    let args = Args::parse(rest, &["--json"], &[]);
+    let args = Args::parse(rest, &["--json", "--stdin"], &[]);
     let file = args.file(0);
     let json = args.has("--json");
-    let m = open(file, json);
+    let m = if args.has("--stdin") {
+        let source = read_source(&args, file, json);
+        Module::from_source(Path::new(file), source).unwrap_or_else(|f| fail(&f, json))
+    } else {
+        open(file, json)
+    };
     let warnings = m.warnings();
     if json {
         out_json(Json::obj(vec![
@@ -437,10 +456,12 @@ fn cmd_verify(rest: &[String]) {
 }
 
 fn cmd_fmt(rest: &[String]) {
-    let args = Args::parse(rest, &["--write", "-w", "--check"], &[]);
+    let args = Args::parse(rest, &["--write", "-w", "--check", "--stdin"], &[]);
     let file = args.file(0);
-    let source = fs::read_to_string(file)
-        .unwrap_or_else(|e| fail_message(&format!("failed to read `{file}`: {e}"), false));
+    if args.has("--stdin") && (args.has("--write") || args.has("-w")) {
+        usage_error("`--stdin` prints the result; it cannot be combined with `--write`");
+    }
+    let source = read_source(&args, file, false);
     let prog = parse_program_full(&source, 0).unwrap_or_else(|diagnostics| {
         let sources = SourceMap::single(file, source.clone());
         fail(&Failure { diagnostics, sources }, false)
@@ -463,11 +484,13 @@ fn cmd_fmt(rest: &[String]) {
     }
 }
 
-fn print_fixes(fixes: &[AppliedFix]) {
+fn fixes_human(fixes: &[AppliedFix]) -> String {
+    let mut text = String::new();
     for f in fixes {
         let place = f.block_id.as_deref().map(|b| format!(" [in {b}]")).unwrap_or_default();
-        out(&format!("fixed[{}]{place}\n  - {}\n  + {}\n", f.code, f.before, f.after));
+        text.push_str(&format!("fixed[{}]{place}\n  - {}\n  + {}\n", f.code, f.before, f.after));
     }
+    text
 }
 
 fn fixes_json(fixes: &[AppliedFix]) -> Json {
@@ -475,12 +498,12 @@ fn fixes_json(fixes: &[AppliedFix]) -> Json {
 }
 
 fn cmd_fix(rest: &[String]) {
-    let args = Args::parse(rest, &["--json", "--dry-run"], &[]);
+    let args = Args::parse(rest, &["--json", "--dry-run", "--stdin"], &[]);
     let json = args.has("--json");
+    let from_stdin = args.has("--stdin");
     let file = args.file(0);
     let path = Path::new(file);
-    let original = fs::read_to_string(path)
-        .unwrap_or_else(|e| fail_message(&format!("failed to read `{file}`: {e}"), json));
+    let original = read_source(&args, file, json);
     let problems = |t: &str| match Module::from_source(path, t.to_string()) {
         Ok(_) => Vec::new(),
         Err(f) => f.diagnostics,
@@ -490,12 +513,12 @@ fn cmd_fix(rest: &[String]) {
         if let Ok(prog) = parse_program_full(&text, 0) {
             text = format_program(&prog);
         }
-        if !args.has("--dry-run") {
+        if !args.has("--dry-run") && !from_stdin {
             commit(path, &original, &text)
                 .unwrap_or_else(|e| fail_message(&format!("`{file}` was not changed: {e}"), json));
         }
     }
-    let rest = Module::from_source(path, text).err();
+    let rest = Module::from_source(path, text.clone()).err();
     let ok = rest.is_none();
     let next_action = match &rest {
         None => format!("The file compiles. Run `blocks verify {file}`."),
@@ -503,21 +526,30 @@ fn cmd_fix(rest: &[String]) {
     };
     if json {
         let errors = rest.iter().flat_map(|f| f.diagnostics.iter().map(|d| d.to_json(&f.sources)));
-        out_json(Json::obj(vec![
+        let mut entries = vec![
             ("ok", Json::Bool(ok)),
             ("file", Json::str(file)),
             ("next_action", Json::str(next_action)),
             ("applied_fixes", fixes_json(&fixes)),
             ("errors", Json::Arr(errors.collect())),
-        ]));
+        ];
+        if from_stdin {
+            entries.push(("text", Json::str(text)));
+        }
+        out_json(Json::obj(entries));
     } else {
-        print_fixes(&fixes);
+        let summary = format!("{}{} fix(es). {next_action}\n", fixes_human(&fixes), fixes.len());
         if let Some(f) = &rest {
             for d in &f.diagnostics {
                 eprint!("{}", d.format_human(&f.sources));
             }
         }
-        out(&format!("{} fix(es). {next_action}\n", fixes.len()));
+        if from_stdin {
+            eprint!("{summary}");
+            out(&text);
+        } else {
+            out(&summary);
+        }
     }
     if !ok {
         process::exit(1);
@@ -629,7 +661,7 @@ fn cmd_patch(rest: &[String]) {
         entries.push(("applied_fixes", fixes_json(&outcome.fixes)));
         out_json(Json::obj(entries));
     } else {
-        print_fixes(&outcome.fixes);
+        out(&fixes_human(&outcome.fixes));
         print_report(r);
         let ids: Vec<String> = outcome.changes.iter().map(|c| format!("{} `{}`", c.action, c.id)).collect();
         let ids = ids.join(", ");

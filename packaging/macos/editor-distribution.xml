@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<installer-gui-script minSpecVersion="2">
+    <title>Blocks Editor</title>
+    <conclusion file="conclusion.html" mime-type="text/html"/>
+    <!-- Without hostArchitectures, Apple silicon would ask for Rosetta. -->
+    <options customize="never" require-scripts="false" hostArchitectures="arm64,x86_64"/>
+    <domains enable_localSystem="true" enable_currentUserHome="false" enable_anywhere="false"/>
+    <allowed-os-versions>
+        <os-version min="11.0"/>
+    </allowed-os-versions>
+    <choices-outline>
+        <line choice="editor"/>
+    </choices-outline>
+    <choice id="editor" title="Blocks Editor">
+        <pkg-ref id="com.github.kursatkaankara.blocks.editor"/>
+    </choice>
+    <pkg-ref id="com.github.kursatkaankara.blocks.editor">editor.pkg</pkg-ref>
+</installer-gui-script>

@@ -451,6 +451,33 @@ fn the_command_line_patches_files_atomically() {
 }
 
 #[test]
+fn editors_can_work_on_unsaved_text() {
+    let dir = temp_path("unsaved");
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::write(dir.join("lib.blk"), "fn one() -> Int\n    return 1\nend\n").unwrap();
+    let path = dir.join("yeni ş.blk");
+    let file = path.to_str().unwrap();
+    let text = "import \"lib.blk\"\n\nfn f() -> Bool\n  return one()==1 && true\nend\n";
+    let fixed = "import \"lib.blk\"\n\nfn f() -> Bool\n    return one() == 1 and true\nend\n";
+
+    let bad = blocks(&["check", file, "--stdin", "--json"], text);
+    assert_eq!(bad.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&bad.stdout).contains("\"line\": 4"));
+    assert_eq!(blocks(&["check", file, "--stdin"], fixed).status.code(), Some(0));
+
+    let plain = blocks(&["fix", file, "--stdin"], text);
+    assert_eq!(String::from_utf8_lossy(&plain.stdout), fixed);
+    let json = blocks(&["fix", file, "--stdin", "--json"], text);
+    assert!(String::from_utf8_lossy(&json.stdout).contains("\"text\": \"import \\\"lib.blk\\\"\\n"));
+    assert_eq!(blocks(&["fmt", file, "--stdin"], fixed).stdout, fixed.as_bytes());
+
+    // On disk nothing changes.
+    assert_eq!(blocks(&["fmt", file, "--stdin", "--write"], fixed).status.code(), Some(2));
+    assert!(!path.exists());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
 fn the_guide_is_complete_and_its_examples_compile() {
     let guide = String::from_utf8(blocks(&["guide"], "").stdout).unwrap();
     for b in blocks_lang::builtins::all() {
