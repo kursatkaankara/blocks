@@ -6,7 +6,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::ast::*;
@@ -50,7 +50,7 @@ pub fn compile_native_binary(
     fs::write(&tmp_rs, &rust_src)
         .map_err(|e| format!("failed to write temporary codegen file `{}`: {e}", tmp_rs.display()))?;
 
-    let result = Command::new("rustc")
+    let result = Command::new(find_rustc())
         .arg("--edition=2021")
         .arg("--crate-name=blocks_app")
         .arg(format!("-Copt-level={}", opt_level.min(3)))
@@ -61,16 +61,36 @@ pub fn compile_native_binary(
         .output();
     let _ = fs::remove_file(&tmp_rs);
     let output = result.map_err(|e| {
-        format!("failed to run `rustc`: {e} (native builds need a Rust toolchain; `blocks run` and `blocks test` do not)")
+        format!("failed to run `rustc`: {e} (native builds need a Rust toolchain, see https://rustup.rs; `blocks run` and `blocks test` do not)")
     })?;
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
+        if stderr.contains("xcrun: error") || stderr.contains("linker `cc` not found") {
+            let install = if cfg!(target_os = "macos") { "run `xcode-select --install`" } else { "install a C compiler" };
+            return Err(format!("native builds need a linker: {install}, then try again (`blocks run` works without it)"));
+        }
         return Err(format!(
             "internal error: the native backend produced code `rustc` rejects (please report it; `blocks run` is unaffected):\n{stderr}"
         ));
     }
     Ok(rust_src)
+}
+
+/// `rustc` from the `PATH`, or from where it is usually installed: programs that are not started
+/// from a terminal, such as editors and agents, often have a shorter `PATH`.
+fn find_rustc() -> PathBuf {
+    let on_path = std::env::var_os("PATH")
+        .map_or(false, |p| std::env::split_paths(&p).any(|dir| dir.join("rustc").is_file()));
+    if on_path {
+        return PathBuf::from("rustc");
+    }
+    let home = std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cargo/bin/rustc"));
+    let usual = ["/opt/homebrew/bin/rustc", "/usr/local/bin/rustc"].map(PathBuf::from);
+    home.into_iter()
+        .chain(usual)
+        .find(|p| p.is_file())
+        .unwrap_or_else(|| PathBuf::from("rustc"))
 }
 
 /// Fields that must be boxed because their type contains the owner by value.

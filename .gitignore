@@ -2,3 +2,4 @@
 *.blk.rs
 *.out
 /tmp_bench/
+/dist/
