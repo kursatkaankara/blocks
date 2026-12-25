@@ -7,7 +7,7 @@ use std::path::Path;
 
 use crate::agent::{Failure, Module};
 use crate::ast::Item;
-use crate::diag::{Diagnostic, Severity};
+use crate::diag::{fix_request, Diagnostic, Severity};
 use crate::fuzz::{fuzz_program, Counterexample, FuzzOutcome, FuzzStatus};
 use crate::interp::{coverage_points, run_tests, TestOutcome};
 use crate::json::Json;
@@ -84,10 +84,7 @@ pub fn check_failed(f: Failure) -> Report {
     Report {
         ok: false,
         stage: "check",
-        next_action: format!(
-            "Fix the {} error(s){place}: each has a `fix_hint`. Then verify again.",
-            f.diagnostics.len()
-        ),
+        next_action: format!("Fix the {}. Then verify again.", fix_request(&f.diagnostics, &place)),
         diagnostics: f.diagnostics,
         tests: Vec::new(),
         fuzz: Vec::new(),

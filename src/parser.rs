@@ -181,6 +181,11 @@ impl Parser {
         self.errors.push(d);
     }
 
+    /// Something other languages have and Blocks does not. The hint says what to write instead.
+    fn no_such_thing(&mut self, what: &str, at: Span, hint: &str) {
+        self.report(Diagnostic::error("E_NOT_IN_BLOCKS", format!("Blocks has no {what}"), at).with_hint(hint));
+    }
+
     fn expect(&mut self, expected: &TokenKind, hint: Option<&str>) -> Option<Token> {
         if self.at(expected) {
             return Some(self.advance());
@@ -195,8 +200,16 @@ impl Parser {
             ),
             found.span,
         );
-        if let Some(h) = hint {
-            d = d.with_hint(h);
+        let closing = matches!(expected, TokenKind::RParen | TokenKind::RBracket | TokenKind::RBrace);
+        match hint {
+            Some(h) => d = d.with_hint(h),
+            None if closing => {
+                d = d.with_hint(format!(
+                    "Put a `,` before a further item, or close the bracket with `{}` here",
+                    expected.spelling()
+                ))
+            }
+            None => d = d.with_hint(format!("Write `{}` here", expected.spelling())),
         }
         self.report(d);
         None
@@ -331,6 +344,8 @@ impl Parser {
                     d = d.with_hint(format!(
                         "`{kw}` is a reserved keyword; pick another name, e.g. `{kw}_value`"
                     ));
+                } else {
+                    d = d.with_hint("Write a name here: letters, digits, and `_`, not starting with a digit");
                 }
                 self.report(d);
                 None
@@ -353,6 +368,8 @@ impl Parser {
                 );
                 if matches!(tok.kind, TokenKind::InterpStr(_)) {
                     d = d.with_hint("This string must be constant; write `\\${` for a literal `${`");
+                } else {
+                    d = d.with_hint("Write a text in double quotes here");
                 }
                 self.report(d);
                 None
@@ -488,7 +505,15 @@ impl Parser {
                     TokenKind::Ident(s) if matches!(s.as_str(), "def" | "func" | "function" | "pub" | "export" | "public" | "async") => {
                         ("E_PARSE_TOP_LEVEL", "Declare functions with `fn name(param: Type) -> Type ... end`")
                     }
-                    TokenKind::Ident(s) if matches!(s.as_str(), "struct" | "class" | "record" | "interface") => {
+                    TokenKind::Ident(s) if matches!(s.as_str(), "impl" | "trait" | "interface" | "protocol" | "extend") => (
+                        "E_PARSE_TOP_LEVEL",
+                        "There are no methods or interfaces: write a function at the top level that takes the value, `fn area(shape: Shape) -> Float`",
+                    ),
+                    TokenKind::Ident(s) if matches!(s.as_str(), "use" | "from" | "using" | "include" | "require") => (
+                        "E_PARSE_TOP_LEVEL",
+                        "Built-in functions need no import; other files are named with `import \"file.blk\"`",
+                    ),
+                    TokenKind::Ident(s) if matches!(s.as_str(), "struct" | "class" | "record") => {
                         ("E_PARSE_TOP_LEVEL", "Declare records with `type Name ... end` and variants with `enum Name ... end`")
                     }
                     _ => (
@@ -545,6 +570,7 @@ impl Parser {
         let start = self.advance().span; // type
         let (name, _) = self.expect_ident("type name")?;
         self.block_id = Some(format!("type:{name}"));
+        self.no_type_params(&name)?;
         self.open_block("type", opener);
         self.eat_header_colon();
         let mut intent = None;
@@ -613,11 +639,22 @@ impl Parser {
         }
     }
 
+    /// Only functions have type parameters.
+    fn no_type_params(&mut self, name: &str) -> Option<()> {
+        if !matches!(self.peek().kind, TokenKind::LBracket | TokenKind::Lt) {
+            return Some(());
+        }
+        let hint = format!("Write the types that `{name}` holds; only functions have type parameters: `fn first[T](xs: List[T]) -> T?`");
+        self.no_such_thing("types with type parameters", self.peek().span, &hint);
+        None
+    }
+
     fn parse_enum_decl(&mut self) -> Option<EnumDecl> {
         let opener = self.pos;
         let start = self.advance().span; // enum
         let (name, _) = self.expect_ident("enum name")?;
         self.block_id = Some(format!("enum:{name}"));
+        self.no_type_params(&name)?;
         self.open_block("enum", opener);
         let mut intent = None;
         if self.eat(&TokenKind::Intent) {
@@ -970,8 +1007,20 @@ impl Parser {
     fn parse_primary_type_inner(&mut self) -> Option<TypeExpr> {
         if self.eat(&TokenKind::LParen) {
             let inner = self.parse_type()?;
+            if self.at(&TokenKind::Comma) {
+                self.no_such_thing("tuples", self.peek().span, "Declare a `type` with named fields and use its name here");
+                return None;
+            }
             self.expect(&TokenKind::RParen, None)?;
             return Some(inner);
+        }
+        if self.at(&TokenKind::Fn) {
+            self.no_such_thing(
+                "function values",
+                self.peek().span,
+                "Call the function by its name, use a pipeline stage with a lambda, or pass an `enum` that says what to do",
+            );
+            return None;
         }
         let (name, name_span) = self.expect_ident("type name")?;
         // `List<T>`, `Vec[T]`, `dict[K, V]`, `Optional[T]`: read on, and say how it is written here.
@@ -1075,12 +1124,117 @@ impl Parser {
 
     /// `if cond`, `elif cond`, or `else if cond`; an optional trailing `then` is tolerated.
     fn eat_block_then(&mut self) {
-        let then_ends_line = matches!(self.peek().kind, TokenKind::Then)
-            && self.peek_n(1).span.line != self.peek().span.line;
-        if then_ends_line {
-            self.advance();
+        let at = self.peek().span;
+        if self.at(&TokenKind::Then) {
+            if self.peek_n(1).span.line != at.line {
+                self.advance();
+            } else if self.then_opens_block() {
+                self.advance();
+                self.report(
+                    Diagnostic::error("E_PARSE_IF_THEN", "`then` stands before a value, not before a statement", at)
+                        .with_hint("Write the statement on a line of its own below `if cond`, and `end` below it")
+                        .with_edit(at, "\n"),
+                );
+            }
         }
         self.eat_header_colon();
+    }
+
+    /// `if c then return 1 end`: what follows `then` on this line is a statement.
+    fn then_opens_block(&self) -> bool {
+        let line = self.peek().span.line;
+        let rest: Vec<&TokenKind> = (1..self.tokens.len() - self.pos)
+            .map(|i| self.peek_n(i))
+            .take_while(|t| t.span.line == line && !matches!(t.kind, TokenKind::Eof))
+            .map(|t| &t.kind)
+            .collect();
+        let statement = matches!(
+            rest.first(),
+            Some(
+                TokenKind::Return
+                    | TokenKind::Break
+                    | TokenKind::Continue
+                    | TokenKind::Let
+                    | TokenKind::Mut
+                    | TokenKind::Assert
+                    | TokenKind::While
+                    | TokenKind::For
+            )
+        );
+        let assigns = |k: &&TokenKind| {
+            matches!(
+                k,
+                TokenKind::Eq | TokenKind::PlusEq | TokenKind::MinusEq | TokenKind::StarEq | TokenKind::SlashEq
+            )
+        };
+        let has = |kind: TokenKind| rest.iter().any(|k| **k == kind);
+        statement || rest.iter().any(assigns) || (has(TokenKind::End) && !has(TokenKind::Else))
+    }
+
+    /// Statements of other languages that start with a word Blocks does not know. `Err` when the
+    /// problem is reported and parsing cannot go on, `Ok(None)` when it is not such a statement.
+    fn parse_foreign_stmt(&mut self, word: &str) -> Result<Option<Stmt>, ()> {
+        let (at, next) = (self.peek().span, self.peek_n(1));
+        let alone = next.span.line != at.line || matches!(next.kind, TokenKind::Colon | TokenKind::Eof);
+        let operand = !alone
+            && matches!(
+                next.kind,
+                TokenKind::Ident(_)
+                    | TokenKind::Str(_)
+                    | TokenKind::InterpStr(_)
+                    | TokenKind::Int(_)
+                    | TokenKind::ErrKw
+                    | TokenKind::Not
+            );
+        let call = matches!(next.kind, TokenKind::LParen) && !alone;
+        let (what, hint) = match word {
+            "pass" if alone => {
+                self.advance();
+                self.report(
+                    Diagnostic::error("E_NOT_IN_BLOCKS", "`pass` is not needed", at)
+                        .with_hint("Leave the block empty")
+                        .with_edit(at, ""),
+                );
+                return Ok(Some(Stmt::Expr(Expr::new(ExprKind::UnitLit, at))));
+            }
+            "loop" if alone => {
+                self.report(
+                    Diagnostic::error("E_NOT_IN_BLOCKS", "`loop` is written `while true`", at)
+                        .with_hint("Leave the loop with `break`")
+                        .with_edit(at, "while true"),
+                );
+                self.open_block("while", self.pos);
+                self.advance();
+                self.eat_header_colon();
+                let body = self.parse_stmt_list(&[TokenKind::End]).ok_or(())?;
+                let span = at.merge(self.close_block().ok_or(())?);
+                return Ok(Some(Stmt::While { cond: Expr::new(ExprKind::BoolLit(true), at), body, span }));
+            }
+            "switch" | "when" if operand => {
+                self.report(
+                    Diagnostic::error("E_NOT_IN_BLOCKS", format!("`{word}` is written `match`"), at)
+                        .with_hint("Write `match value`, then `case pattern => ...` lines and `end`")
+                        .with_edit(at, "match"),
+                );
+                return self.parse_match_expr().map(|e| Some(Stmt::Expr(e))).ok_or(());
+            }
+            "try" | "catch" | "except" | "finally" if alone => (
+                "exceptions",
+                "A function that can fail returns `T ! E`: pass its error on with `f()?`, or handle it with `match f()`, `case ok(v) => ...`, `case err(e) => ...`",
+            ),
+            "throw" | "raise" if operand || call || alone => (
+                "exceptions",
+                "Return the error: `return err \"reason\"` in a function of type `T ! Str`",
+            ),
+            "do" | "repeat" if alone => ("loop that tests at its end", "Write `while true` and leave it with `if cond` and `break`"),
+            "unless" if operand || call => ("`unless`", "Write `if not (cond)`"),
+            "foreach" if operand || call => ("`foreach`", "Write `for x in xs`"),
+            "del" | "delete" if operand => ("`del`", "Use `map_remove(inout m, key)` or `remove_at(inout xs, i)`"),
+            "yield" if operand || alone => ("generators", "Collect the values in a list and return it"),
+            _ => return Ok(None),
+        };
+        self.no_such_thing(what, at, hint);
+        Err(())
     }
 
     /// Python's `:` at the end of a line that opens a block.
@@ -1131,6 +1285,15 @@ impl Parser {
             TokenKind::For => {
                 self.open_block("for", self.pos);
                 let start = self.advance().span;
+                let pair = self.at(&TokenKind::LParen) || matches!(self.peek_n(1).kind, TokenKind::Comma);
+                if pair {
+                    self.no_such_thing(
+                        "loops over pairs",
+                        self.peek().span,
+                        "For a map: `for k in map_keys(m)` and `map_get(m, k)`; for positions: `for i in 0..len(xs)` and `xs[i]`",
+                    );
+                    return None;
+                }
                 let (var, _) = self.expect_ident("loop variable")?;
                 self.expect(&TokenKind::In, Some("Use `for item in collection` or `for i in 0..n`"))?;
                 let first = self.parse_expr()?;
@@ -1211,6 +1374,10 @@ impl Parser {
                     );
                 if has_val {
                     let val = self.parse_expr()?;
+                    if self.at(&TokenKind::Comma) {
+                        self.no_such_thing("tuples", self.peek().span, "Declare a `type` with named fields and return a value of it");
+                        return None;
+                    }
                     let span = ret_tok.span.merge(val.span);
                     Some(Stmt::Return {
                         value: Some(val),
@@ -1258,7 +1425,20 @@ impl Parser {
             TokenKind::Break => Some(Stmt::Break(self.advance().span)),
             TokenKind::Continue => Some(Stmt::Continue(self.advance().span)),
             _ => {
+                if let TokenKind::Ident(word) = self.peek().kind.clone() {
+                    if let Some(stmt) = self.parse_foreign_stmt(&word).ok()? {
+                        return Some(stmt);
+                    }
+                }
                 let lhs = self.parse_expr()?;
+                if self.at(&TokenKind::Comma) {
+                    self.no_such_thing(
+                        "assignments to several variables",
+                        self.peek().span,
+                        "Assign one variable per line; to swap, keep one value first: `let t = a`, `a = b`, `b = t`",
+                    );
+                    return None;
+                }
                 let assign_op = match self.peek().kind {
                     TokenKind::Eq => Some(AssignOp::Assign),
                     TokenKind::PlusEq => Some(AssignOp::AddAssign),
@@ -1325,6 +1505,14 @@ impl Parser {
             }
             both
         };
+        if self.at(&TokenKind::LParen) || matches!(self.peek_n(1).kind, TokenKind::Comma) {
+            self.no_such_thing(
+                "tuples",
+                self.peek().span,
+                "Bind one name and read the fields: `let p = ...`, then `p.x`; several variables need a line each",
+            );
+            return None;
+        }
         let (name, _) = self.expect_ident("variable name")?;
         let ty = if self.eat(&TokenKind::Colon) {
             Some(self.parse_type()?)
@@ -1845,6 +2033,33 @@ impl Parser {
         Some(Expr::new(ExprKind::Call { callee: member, args }, receiver.merge(close)))
     }
 
+    fn at_range(&self) -> bool {
+        matches!(self.peek().kind, TokenKind::DotDot | TokenKind::DotDotEq | TokenKind::Colon)
+    }
+
+    /// `xs[a..b]` or `xs[a:b]`.
+    fn parse_slice(&mut self, value: Expr, receiver: Span, open: Span, from: Expr) -> Option<Expr> {
+        let sep = self.advance();
+        let mut d = Diagnostic::error("E_PARSE_SLICE", "parts of a list or text are taken with `slice`", open);
+        if self.at(&TokenKind::RBracket) {
+            self.report(d.with_hint("Write `slice(xs, start, len(xs))`"));
+            return None;
+        }
+        let to = self.parse_expr()?;
+        let close = self.expect(&TokenKind::RBracket, None)?.span;
+        d.fix_hint = Some("Write `slice(xs, start, stop)`; `stop` is not included".to_string());
+        // `xs[a..=b]` and Python's negative positions need another `stop`.
+        let negative = |e: &Expr| matches!(e.kind, ExprKind::Unary { .. });
+        if sep.kind != TokenKind::DotDotEq && !negative(&from) && !negative(&to) {
+            d.insert_before(receiver, "slice(");
+            d.edit(open, ", ").edit(sep.span, ", ").edit(close, ")");
+        }
+        self.report(d);
+        let arg = |e: Expr| CallArg { name: None, is_inout: false, span: e.span, expr: e };
+        let span = receiver.merge(close);
+        Some(Expr::new(ExprKind::Call { callee: "slice".to_string(), args: vec![arg(value), arg(from), arg(to)] }, span))
+    }
+
     /// `name` is the file stem of an import.
     fn is_module(&self, name: &str) -> bool {
         self.tokens.windows(2).any(|w| match (&w[0].kind, &w[1].kind) {
@@ -1927,8 +2142,17 @@ impl Parser {
                     );
                 }
                 TokenKind::LBracket if self.peek().span.line == self.prev_span().line => {
-                    self.advance();
+                    let receiver = first.merge(self.prev_span());
+                    let open = self.advance().span;
+                    if self.at_range() {
+                        self.no_such_thing("slices with `[...]`", open, "Use `slice(xs, 0, stop)`; `stop` is not included");
+                        return None;
+                    }
                     let index = self.parse_expr()?;
+                    if self.at_range() {
+                        expr = self.parse_slice(expr, receiver, open, index)?;
+                        continue;
+                    }
                     let end = self.expect(&TokenKind::RBracket, None)?.span;
                     let span = expr.span.merge(end);
                     expr = Expr::new(
@@ -2071,6 +2295,14 @@ impl Parser {
                     return Some(Expr::new(ExprKind::UnitLit, start.merge(end)));
                 }
                 let inner = self.parse_expr()?;
+                if self.at(&TokenKind::Comma) {
+                    self.no_such_thing(
+                        "tuples",
+                        self.peek().span,
+                        "Declare a `type` with named fields; to decide on two values, use `if`/`elif` or a `match` inside a `match`",
+                    );
+                    return None;
+                }
                 self.expect(&TokenKind::RParen, None)?;
                 Some(inner)
             }
@@ -2079,6 +2311,14 @@ impl Parser {
                 let mut elems = Vec::new();
                 while !matches!(self.peek().kind, TokenKind::RBracket | TokenKind::Eof) {
                     elems.push(self.parse_expr()?);
+                    if self.at(&TokenKind::For) {
+                        self.no_such_thing(
+                            "list comprehensions",
+                            self.peek().span,
+                            "Use a pipeline: `xs |> filter(|x| x > 0) |> map(|x| x * 2)`",
+                        );
+                        return None;
+                    }
                     if !self.eat(&TokenKind::Comma) {
                         break;
                     }
@@ -2126,8 +2366,26 @@ impl Parser {
                 );
                 None
             }
+            TokenKind::Ident(name)
+                if matches!(name.as_str(), "new" | "await")
+                    && matches!(self.peek_n(1).kind, TokenKind::Ident(_))
+                    && self.peek_n(1).span.line == tok.span.line =>
+            {
+                self.advance();
+                let hint = if name == "new" { "Write `Point(x: 1, y: 2)`" } else { "Every call waits for its result" };
+                self.report(
+                    Diagnostic::error("E_NOT_IN_BLOCKS", format!("`{name}` is not needed"), tok.span)
+                        .with_hint(hint)
+                        .with_edit(tok.span, ""),
+                );
+                self.parse_primary()
+            }
             TokenKind::Ident(name) => {
                 self.advance();
+                if name == "lambda" && matches!(self.peek().kind, TokenKind::Ident(_)) {
+                    self.no_such_thing("function values", tok.span, "Lambdas exist in pipelines: `xs |> map(|x| x + 1)`; elsewhere, declare a `fn`");
+                    return None;
+                }
                 let bang = self.peek().span;
                 if self.at(&TokenKind::Bang)
                     && bang.start == tok.span.end
@@ -2195,11 +2453,18 @@ impl Parser {
                     TokenKind::If => Some("Wrap an inline `if` used as an operand in parentheses: `a + (if c then x else y)`"),
                     TokenKind::DotDot | TokenKind::DotDotEq => Some("`a..b` is only valid in `for i in a..b`; use `range(a, b)` for a list"),
                     TokenKind::RParen | TokenKind::RBracket => Some("An operand is missing before this closing bracket"),
+                    TokenKind::End | TokenKind::Case | TokenKind::Else | TokenKind::Elif => {
+                        Some("The value before this line is incomplete: an operand is missing after the last operator")
+                    }
                     TokenKind::HashLBrace | TokenKind::RBrace => Some("Map literals are written `#{\"key\": value}`"),
                     TokenKind::Inout => Some("`inout` is only valid directly in front of a call argument: `push(inout xs, v)`"),
                     TokenKind::OkKw | TokenKind::ErrKw | TokenKind::SomeKw | TokenKind::Not => {
                         Some("Wrap this operand in parentheses")
                     }
+                    TokenKind::Return | TokenKind::Break | TokenKind::Continue | TokenKind::Let | TokenKind::Mut => {
+                        Some("A value has to stand here; statements go on lines of their own")
+                    }
+                    _ if tok.kind.keyword().is_none() => Some("Write a value here: a literal, a variable, a call, or `(...)`"),
                     _ => None,
                 };
                 let mut d = Diagnostic::error(
@@ -2422,6 +2687,14 @@ impl Parser {
                 } else {
                     Some(Pattern::Bind(first, tok.span))
                 }
+            }
+            TokenKind::LBracket => {
+                self.no_such_thing("list patterns", tok.span, "Match on the length or on an element: `match len(xs)`, `match get(xs, 0)`");
+                None
+            }
+            TokenKind::LParen => {
+                self.no_such_thing("tuples", tok.span, "Match one value here and the other in a nested `match`, or add a condition: `case p if cond => ...`");
+                None
             }
             _ => {
                 self.report(

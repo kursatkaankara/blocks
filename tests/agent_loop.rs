@@ -371,6 +371,13 @@ fn a_patch_cannot_quietly_lower_the_bar() {
     let p = patch(BANK, PatchRequest { snippet: Some(weaker), ..Default::default() });
     assert!(p.report.ok, "{}", p.report.to_human());
     assert_eq!(codes(&p.report, Severity::Warning)[..2], ["W_CONTRACT_REMOVED", "W_TEST_WEAKENED"]);
+
+    let src = "type Range\n    lo: Int\n    hi: Int\n    invariant lo <= hi\nend\n\nfn width(r: Range) -> Int\n    r.hi - r.lo\nend\n\ntest \"never negative\" for r: Range\n    assert width(r) >= 0\nend\n";
+    let weaker = "type Range\n    lo: Int\n    hi: Int\nend\n\ntest \"never negative\" for r: Range\n    require r.lo <= r.hi\n\n    assert width(r) >= 0\nend\n";
+    let p = patch(src, PatchRequest { snippet: Some(weaker), ..Default::default() });
+    assert!(p.report.ok, "{}", p.report.to_human());
+    let warnings = codes(&p.report, Severity::Warning);
+    assert!(warnings.starts_with(&["W_CONTRACT_REMOVED", "W_TEST_WEAKENED"]), "{warnings:?}");
 }
 
 #[test]

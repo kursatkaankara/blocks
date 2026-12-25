@@ -47,6 +47,7 @@ A file consists of an optional `module` line, `import`s, and blocks. Each block 
 - Types of locals are inferred. When nothing determines a type (`let xs = []` that is never filled), an annotation is required (`E_TYPE_ANNOTATION_NEEDED`).
 - Types may be recursive through `T?`, `List`, `Map`, or an enum variant. A type that could never be built is an error (`E_RECURSIVE_TYPE`).
 - **Generic functions** take type parameters: `fn first[T](xs: List[T]) -> T?`. Each must appear in a parameter (`E_TYPE_PARAM`) and is inferred at the call. Inside the function, values of type `T` can be compared with `==`, turned into text, stored, and passed on, nothing else. As a map key, `K` can only stand for `Str`, `Int`, or `Bool`. Types and enums have no parameters.
+- Positions in lists and text start at 0 and never count from the end; a literal such as `xs[-1]` is an error (`E_NEGATIVE_INDEX`).
 - `==` compares by value. `<` and the like work on `Int`, `Float`, and `Str`.
 
 ## 4. Variables and Mutation
@@ -185,7 +186,9 @@ The report has one `next_action`. It says `ok` when no stage found a problem. Th
 
 ## 12. Repairs
 
-Mistakes with a single sensible correction carry it as an edit (`"auto_fix": true`). `blocks fix FILE` applies them to a file, and `blocks patch` applies them to the patch before verifying it and lists them under `applied_fixes`. They cover syntax from other languages (`&&`, `!x`, `;`, `{ }`, `f"{x}"`, `'text'`, `x++`, `let mut`, `def`, `xs.len()`, `x in xs`, `List<Int>`, `Some`, `None`, `String`) and slips such as a missing `inout`, `let` for a variable that changes, `2` for `2.0`, or `Red` for `Color.Red`.
+Mistakes with a single sensible correction carry it as an edit (`"auto_fix": true`). `blocks fix FILE` applies them to a file, and `blocks patch` applies them to the patch before verifying it and lists them under `applied_fixes`. They cover syntax from other languages (`&&`, `!x`, `;`, `{ }`, `f"{x}"`, `'text'`, `x++`, `let mut`, `def`, `xs.len()`, `x in xs`, `List<Int>`, `xs[1..3]`, `switch`, `Some`, `None`, `String`) and slips such as a missing `inout`, `let` for a variable that changes, `2` for `2.0`, or `Red` for `Color.Red`.
+
+Constructs that Blocks does not have, such as tuples, exceptions, or list comprehensions, are reported as `E_NOT_IN_BLOCKS` together with what to write instead. `tests/slips.txt` lists typical mistakes and what becomes of them.
 
 Everything that needs a decision stays an error: a missing capability, an ignored result, an unknown name, `a / b` where a `Float` is expected. Only blocks of the patch are repaired; a caller that no longer fits is reported.
 

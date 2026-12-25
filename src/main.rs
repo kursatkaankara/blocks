@@ -9,7 +9,7 @@ use blocks_lang::agent::{audit, inspect, map_human, map_json, Failure, Module};
 use blocks_lang::ast::{Capability, Item};
 use blocks_lang::builtins;
 use blocks_lang::codegen_rust::{compile_native_binary, emit_rust};
-use blocks_lang::diag::Severity;
+use blocks_lang::diag::{fix_request, Severity};
 use blocks_lang::fix::{repair, AppliedFix};
 use blocks_lang::fmt::format_program;
 use blocks_lang::fuzz::{fuzz_program, FuzzStatus};
@@ -35,8 +35,8 @@ USAGE:
   blocks fuzz <file.blk> [fn:name] [--json]
       Call functions with generated inputs (effects are simulated), looking for contract violations and traps
   blocks verify <file.blk> [--strict] [--no-fuzz] [--json]
-      check + test + fuzz + coverage in one report with a single `next_action`
-      (`--strict` also fails on warnings and untested code)
+      check + test + fuzz + coverage + pinning in one report with a single `next_action`
+      (`--strict` also fails on warnings: untested code, changes that no test would notice)
   blocks fix <file.blk> [--dry-run] [--json]
       Repair mistakes that have a single sensible correction (`&&`, `xs.len()`, a missing `inout`, ...)
   blocks fmt <file.blk> [--write | --check]
@@ -495,7 +495,7 @@ fn cmd_fix(rest: &[String]) {
     let ok = rest.is_none();
     let next_action = match &rest {
         None => format!("The file compiles. Run `blocks verify {file}`."),
-        Some(f) => format!("Fix the remaining {} error(s): each has a `fix_hint`. Then verify.", f.diagnostics.len()),
+        Some(f) => format!("Fix the remaining {}. Then verify.", fix_request(&f.diagnostics, "")),
     };
     if json {
         let errors = rest.iter().flat_map(|f| f.diagnostics.iter().map(|d| d.to_json(&f.sources)));

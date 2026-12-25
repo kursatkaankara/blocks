@@ -168,3 +168,14 @@ impl Diagnostic {
         out
     }
 }
+
+/// "Fix the 2 error(s)", with a pointer to the hints only if there are any.
+pub fn fix_request(errors: &[Diagnostic], place: &str) -> String {
+    let hints = errors.iter().filter(|d| d.fix_hint.is_some()).count();
+    let advice = match hints {
+        0 => "",
+        n if n == errors.len() => ": each has a `fix_hint`",
+        _ => ": most have a `fix_hint`",
+    };
+    format!("{} error(s){place}{advice}", errors.len())
+}

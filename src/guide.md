@@ -1,6 +1,7 @@
 # Blocks in one page
 
-Blocks end with `end`. No semicolons, no braces, no classes, no exceptions, no null, no `x.method()`.
+Blocks end with `end`. No semicolons, no braces, no classes, no exceptions, no null, no `x.method()`,
+no tuples, no function values, no list comprehensions, no default parameters.
 Comments: `# text`. One statement per line; a line may continue inside brackets, after an operator, or before `|>`.
 
 ## Declarations
@@ -61,6 +62,7 @@ No implicit conversions: `to_float(n)`, `to_int(x)`, `to_str(v)`. `Int / Int` tr
 let x = 1                      # immutable
 mut xs: List[Int] = []         # mutable; annotate when the type cannot be inferred
 xs[0] = 5                      # also: rec.field = v, grid[i][j] += 1
+xs[len(xs) - 1]                # the last element; -1 is an error. Parts: slice(xs, from, to)
 if a and not b ... elif c ... else ... end
 while cond ... end             # `while true` + `break`
 for i in 0..n ... end          # n excluded; 0..=n included

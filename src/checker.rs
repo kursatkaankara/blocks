@@ -1289,8 +1289,17 @@ impl Checker {
             let names = self.visible_names();
             hints::unknown_var(name, names.iter().map(String::as_str))
         };
+        let hint = hint.unwrap_or_else(|| {
+            let mut vars: Vec<String> = self.scopes.iter().flat_map(|s| s.keys().cloned()).collect();
+            vars.sort();
+            if vars.is_empty() {
+                format!("Declare it first: `let {name} = ...`")
+            } else {
+                format!("Declare it first: `let {name} = ...`. Visible here: `{}`", vars.join("`, `"))
+            }
+        });
         let d = self.err("E_UNDEFINED_VAR", format!("undefined variable `{name}`"), span);
-        d.fix_hint = hint;
+        d.fix_hint = Some(hint);
         if let Some(new) = rename {
             d.edit_word(span, name, new);
         }
@@ -1768,6 +1777,7 @@ impl Checker {
             }
             ExprKind::Index { base, index } => {
                 let bty = self.check_place(base, false);
+                self.check_not_negative(base, index);
                 self.index_type(&bty, index, place.span, true)
             }
             _ => self.check_expr(place, None),
@@ -1822,6 +1832,27 @@ impl Checker {
             span,
             format!("{guess}Fields of `{}`: {}", sig.name, known.join(", ")),
         );
+    }
+
+    /// `xs[-1]`, `get(xs, -1)`, `slice(xs, -3, len(xs))`: positions never count from the end.
+    fn check_not_negative(&mut self, list: &Expr, position: &Expr) {
+        let ExprKind::Unary { op: UnaryOp::Neg, expr } = &position.kind else {
+            return;
+        };
+        let ExprKind::IntLit(n) = expr.kind else {
+            return;
+        };
+        let simple = list.place_root().is_some();
+        let from_end = format!("len({}) - {n}", if simple { crate::fmt::format_expr_flat(list) } else { "xs".to_string() });
+        let d = self.err_hint(
+            "E_NEGATIVE_INDEX",
+            format!("position {} is before the first element; positions do not count from the end", -n),
+            position.span,
+            format!("Write `{from_end}`"),
+        );
+        if simple {
+            d.edit(position.span, from_end);
+        }
     }
 
     fn index_type(&mut self, base_ty: &Ty, index: &Expr, span: Span, assigning: bool) -> Ty {
@@ -2066,6 +2097,7 @@ impl Checker {
             ExprKind::Index { base, index } => {
                 let bty = self.check_expr(base, None);
                 let t = self.index_type(&bty, index, expr.span, false);
+                self.check_not_negative(base, index);
                 self.check_exclusive(&[base, index], expr.span);
                 t
             }
@@ -2811,6 +2843,11 @@ impl Checker {
             }
         }
 
+        if matches!(callee, "get" | "slice" | "char_at" | "remove_at") {
+            for position in args.iter().skip(1) {
+                self.check_not_negative(&args[0].expr, &position.expr);
+            }
+        }
         let mut vars = HashMap::new();
         let params: Vec<(String, Ty, bool)> = chosen
             .decl

@@ -63,7 +63,7 @@ blocks patch --from - --json  bloğu ve testlerini birlikte gönder
 
 Her `patch` ve `verify` aynı adımlardan geçer:
 
-1. **Onarım (yalnızca `patch`):** Tek bir doğru karşılığı olan yazım hataları kendiliğinden düzeltilir: `&&`, `xs.len()`, `None`, `String`, unutulmuş `inout`, `let` ile tanımlanıp değiştirilen değişken. Yapılanlar `applied_fixes` altında listelenir. Karar gerektiren hiçbir şeye dokunulmaz. Aynı işi dosyalar için `blocks fix` yapar.
+1. **Onarım (yalnızca `patch`):** Tek bir doğru karşılığı olan yazım hataları kendiliğinden düzeltilir: `&&`, `xs.len()`, `None`, `String`, unutulmuş `inout`, `let` ile tanımlanıp değiştirilen değişken. Yapılanlar `applied_fixes` altında listelenir. Karar gerektiren hiçbir şeye dokunulmaz; Blocks'ta olmayan yapılar (demet, istisna, liste üreteci) yerine ne yazılacağı söylenir. Aynı işi dosyalar için `blocks fix` yapar.
 2. **Denetim:** Tipler, `inout` ayrıklığı, yetkiler, eksiksiz `match`, kullanılmayan sonuçlar, yer değiştirmiş argümanlar. Bütün blokların hataları tek seferde raporlanır.
 3. **Testler:** Bütün `test` blokları simüle edilmiş bir dünyada çalışır; gerçek dosyalara, saate veya ortama dokunmaz. Sonsuz döngü ve sonsuz özyineleme durdurulup raporlanır.
 4. **Üretilmiş girdiler:** Her fonksiyon, `require` ve `invariant` koşullarını sağlayan 200 girdiyle denenir. Dosya okuyan fonksiyonlara dosyalar da üretilir. Bir çökme veya bozulan sözleşme bulunursa girdi en küçük hâline indirgenir ve hazır bir `test` bloğu olarak geri verilir.
@@ -170,5 +170,5 @@ Blocks'un Rust'tan yavaş kalmasının nedeni her tam sayı işleminde taşma de
 | `src/verify.rs`, `src/patch.rs`, `src/mcp.rs` | Doğrulama raporu, atomik yama, MCP sunucusu |
 | `src/codegen_rust.rs`, `src/runtime_prelude.rs` | Yerel derleme |
 | `src/agent.rs`, `src/fmt.rs`, `src/guide.md` | `map`, `inspect`, `audit`; biçimlendirici; dil kılavuzu |
-| `tests/` | Hata sınıfları, biçimlendirme, ajan döngüsü ve VM ile yerel derlemenin eşdeğerliği |
+| `tests/` | Hata sınıfları, tipik yazım hataları (`slips.txt`), biçimlendirme, ajan döngüsü ve VM ile yerel derlemenin eşdeğerliği |
 | `examples/`, `benchmarks/` | Örnekler ve hız karşılaştırması |
