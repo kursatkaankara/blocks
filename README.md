@@ -125,7 +125,7 @@ curl -fL -o /tmp/Blocks.pkg https://github.com/kursatkaankara/blocks/releases/la
 
 Paketi [Releases](https://github.com/kursatkaankara/blocks/releases/latest) sayfasından indirip çift tıklayarak da kurabilirsin. Apple'a kayıtlı bir geliştirici kimliğiyle imzalı olmadığı için macOS ilk açılışta engeller: uyarıyı kapat, **Sistem Ayarları → Gizlilik ve Güvenlik** sayfasındaki **Yine de Aç** düğmesine bas.
 
-Kurulum `blocks` komutunu ve yerel derleme için gerekenleri (yüklü değilse Rust ve Apple komut satırı araçları) kurar. Paket, `main` dalındaki her değişiklikte GitHub tarafından yeniden oluşturulur; güncellemek için aynı adımları tekrarla. Kaldırmak için: `sudo rm -rf /usr/local/blocks /usr/local/bin/blocks`.
+Kurulum `blocks` komutunu ve yerel derleme için gerekenleri (yüklü değilse Rust ve Apple komut satırı araçları) kurar. Paket, `main` dalındaki her değişiklikte GitHub tarafından yeniden oluşturulur; güncellemek için aynı adımları tekrarla. Daha önce `cargo install` ile kurduysan eski komut öne geçebilir; onu `cargo uninstall blocks-lang` ile kaldır. Blocks'u tamamen kaldırmak için: `sudo rm -rf /usr/local/blocks /usr/local/bin/blocks`.
 
 ### Kaynaktan
 
