@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, Write};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use crate::ast::*;
@@ -9,10 +10,13 @@ use crate::checker::{CheckedProgram, Ty};
 use crate::diag::Diagnostic;
 use crate::fmt::{format_expr_flat, quote_str};
 use crate::span::{Span, SpanKey};
+use crate::world::World;
 
 /// Largest list `repeat` / `range` may build; beyond that the program is almost certainly wrong.
 pub const MAX_LIST_LEN: i64 = 1 << 28;
 const DEFAULT_TEST_FUEL: u64 = 50_000_000;
+/// Random numbers in tests are always the same.
+pub const TEST_SEED: u64 = 0x5eed_b10c;
 const MAX_CALL_DEPTH: usize = 10_000;
 const VM_STACK_BYTES: usize = 1 << 30;
 
@@ -219,7 +223,9 @@ type R<'a, T = Value<'a>> = Result<T, Ctl<'a>>;
 
 #[derive(Debug, Clone)]
 pub struct VmConfig {
-    pub capture_output: bool,
+    /// Run in a simulated world: output is captured, and files, environment, arguments, input, and
+    /// clock exist only in memory.
+    pub simulated: bool,
     pub denied_caps: BTreeSet<Capability>,
     pub cli_args: Vec<String>,
     /// Maximum number of evaluation steps (`None` = unlimited).
@@ -231,7 +237,7 @@ pub struct VmConfig {
 impl Default for VmConfig {
     fn default() -> Self {
         Self {
-            capture_output: false,
+            simulated: false,
             denied_caps: BTreeSet::new(),
             cli_args: Vec::new(),
             fuel: None,
@@ -244,9 +250,9 @@ impl VmConfig {
     /// Deterministic, bounded settings used for tests and fuzzing.
     pub fn sandboxed() -> Self {
         Self {
-            capture_output: true,
+            simulated: true,
             fuel: Some(DEFAULT_TEST_FUEL),
-            seed: Some(0x5eed_b10c),
+            seed: Some(TEST_SEED),
             ..Self::default()
         }
     }
@@ -344,33 +350,73 @@ pub fn on_big_stack<T: Send>(f: impl FnOnce() -> T + Send) -> T {
     })
 }
 
+/// `f(0), f(1), ... f(n - 1)`, computed on all cores, each worker with a large stack.
+pub fn in_parallel<T: Send>(n: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
+    let workers = std::thread::available_parallelism().map_or(1, |c| c.get()).min(n);
+    let next = AtomicUsize::new(0);
+    let (next, f) = (&next, &f);
+    let mut done: Vec<(usize, T)> = std::thread::scope(|s| {
+        let start = |_| {
+            std::thread::Builder::new()
+                .stack_size(VM_STACK_BYTES)
+                .spawn_scoped(s, move || {
+                    let mut out = Vec::new();
+                    loop {
+                        let i = next.fetch_add(1, Ordering::Relaxed);
+                        if i >= n {
+                            return out;
+                        }
+                        out.push((i, f(i)));
+                    }
+                })
+                .expect("failed to start an evaluation thread")
+        };
+        let handles: Vec<_> = (0..workers).map(start).collect();
+        let join = |h: std::thread::ScopedJoinHandle<'_, _>| h.join().unwrap_or_else(|p| std::panic::resume_unwind(p));
+        handles.into_iter().flat_map(join).collect()
+    });
+    done.sort_by_key(|(i, _)| *i);
+    done.into_iter().map(|(_, v)| v).collect()
+}
+
 /// Runs every `test` block accepted by `select`, each in a fresh deterministic VM.
 pub fn run_tests(
     prog: &Program,
     checked: &CheckedProgram,
     select: &(dyn Fn(&TestDecl) -> bool + Sync),
 ) -> TestRun {
-    on_big_stack(|| {
-        let mut run = TestRun::default();
-        for item in &prog.items {
-            let Item::Test(t) = item else { continue };
-            if !select(t) {
-                continue;
-            }
+    let tests: Vec<&TestDecl> = prog
+        .items
+        .iter()
+        .filter_map(|i| match i {
+            Item::Test(t) if select(t) => Some(t),
+            _ => None,
+        })
+        .collect();
+    let results = in_parallel(tests.len(), |i| {
+        let t = tests[i];
+        let t0 = Instant::now();
+        let (error, output, coverage) = if t.params.is_empty() {
             let mut vm = Interpreter::new(prog, checked, VmConfig::sandboxed());
-            let t0 = Instant::now();
-            let result = vm.run_test(t);
-            run.outcomes.push(TestOutcome {
-                name: t.name.clone(),
-                passed: result.is_ok(),
-                duration_us: t0.elapsed().as_micros(),
-                error: result.err(),
-                output: std::mem::take(&mut vm.output),
-            });
-            run.coverage.merge(&vm.coverage);
-        }
-        run
-    })
+            (vm.run_test(t, &[]).err(), vm.output, vm.coverage)
+        } else {
+            crate::fuzz::run_property(prog, checked, t)
+        };
+        let outcome = TestOutcome {
+            name: t.name.clone(),
+            passed: error.is_none(),
+            duration_us: t0.elapsed().as_micros(),
+            error,
+            output,
+        };
+        (outcome, coverage)
+    });
+    let mut run = TestRun::default();
+    for (outcome, coverage) in results {
+        run.outcomes.push(outcome);
+        run.coverage.merge(&coverage);
+    }
+    run
 }
 
 // ---- Interpreter ----
@@ -394,8 +440,13 @@ pub struct Interpreter<'a> {
     const_decls: HashMap<&'a str, &'a ConstDecl>,
     consts: HashMap<&'a str, Value<'a>>,
     config: VmConfig,
-    /// Captured `print` output (only with `capture_output`).
+    /// Everything printed (only in a simulated world).
     pub output: String,
+    /// How much of `output` the test has already looked at with `printed()`.
+    printed_upto: usize,
+    pub world: Option<World>,
+    /// Some type of the program has an `invariant`.
+    has_invariants: bool,
     pub coverage: Coverage,
     rng_state: u64,
     start_instant: Instant,
@@ -427,8 +478,15 @@ impl<'a> Interpreter<'a> {
             const_decls: HashMap::new(),
             consts: HashMap::new(),
             fuel_left: config.fuel.unwrap_or(u64::MAX),
+            world: config.simulated.then(|| {
+                let mut w = World::empty();
+                w.set_args(config.cli_args.clone());
+                w
+            }),
+            has_invariants: checked.structs.values().any(|s| s.has_invariant),
             config,
             output: String::new(),
+            printed_upto: 0,
             coverage: Coverage::default(),
             rng_state: seed.max(1),
             start_instant: Instant::now(),
@@ -440,19 +498,7 @@ impl<'a> Interpreter<'a> {
         };
         for item in &prog.items {
             match item {
-                Item::Fn(f) => {
-                    let mut olds = Vec::new();
-                    for ens in &f.ensures {
-                        walk_expr(&ens.cond, &mut |e| {
-                            if let ExprKind::Call { callee, args } = &e.kind {
-                                if callee == "old" && args.len() == 1 {
-                                    olds.push(&args[0].expr);
-                                }
-                            }
-                        });
-                    }
-                    vm.fns.insert(&f.name, Rc::new(FnInfo { decl: f, olds }));
-                }
+                Item::Fn(f) => vm.define_fn(f),
                 Item::Type(t) => {
                     vm.types.insert(&t.name, t);
                 }
@@ -466,6 +512,30 @@ impl<'a> Interpreter<'a> {
             }
         }
         vm
+    }
+
+    /// Adds a function, or replaces the one of the same name (which must have the same header).
+    pub fn define_fn(&mut self, f: &'a FnDecl) {
+        let mut olds = Vec::new();
+        for ens in &f.ensures {
+            walk_expr(&ens.cond, &mut |e| {
+                if let ExprKind::Call { callee, args } = &e.kind {
+                    if callee == "old" && args.len() == 1 {
+                        olds.push(&args[0].expr);
+                    }
+                }
+            });
+        }
+        self.fns.insert(&f.name, Rc::new(FnInfo { decl: f, olds }));
+        self.consts.clear(); // may have been computed with the old function
+    }
+
+    /// Starts over in the given world, as if the VM were new.
+    pub fn enter_world(&mut self, world: World, rng_seed: u64) {
+        self.world = Some(world);
+        self.output.clear();
+        self.printed_upto = 0;
+        self.rng_state = rng_seed.max(1);
     }
 
     /// Resets the step budget (each fuzz case gets its own).
@@ -504,17 +574,42 @@ impl<'a> Interpreter<'a> {
         }
     }
 
-    pub fn run_test(&mut self, t: &'a TestDecl) -> Result<(), Trap> {
+    /// Runs a test with values for its parameters; `false` means they break its `require`.
+    pub fn run_test(&mut self, t: &'a TestDecl, args: &[Value<'a>]) -> Result<bool, Trap> {
         self.block = format!("test:{}", t.name);
         self.reset_stack();
-        match self.exec_block(&t.body) {
+        for (p, v) in t.params.iter().zip(args) {
+            self.stack.push((&p.name, v.clone()));
+        }
+        let result = (|| {
+            for r in &t.requires {
+                if !self.eval_bool(&r.cond)? {
+                    return Ok(false);
+                }
+            }
+            match self.exec_block(&t.body) {
+                Err(Ctl::Trap(trap)) => Err(Ctl::Trap(trap)),
+                _ => Ok(true),
+            }
+        })();
+        match result {
+            Ok(ran) => Ok(ran),
             Err(Ctl::Trap(trap)) => Err(*trap),
-            _ => Ok(()),
+            Err(_) => Ok(true),
         }
     }
 
     /// Calls a user function from outside the VM (entry point of the fuzzer).
     pub fn call_named(&mut self, name: &str, args: Vec<Value<'a>>) -> Result<Value<'a>, Trap> {
+        self.call_observed(name, args).map(|(v, _)| v)
+    }
+
+    /// Like `call_named`, but also returns the final values of `inout` parameters.
+    pub fn call_observed(
+        &mut self,
+        name: &str,
+        args: Vec<Value<'a>>,
+    ) -> Result<(Value<'a>, Vec<Value<'a>>), Trap> {
         self.reset_stack();
         self.block.clear();
         let info = match self.fns.get(name) {
@@ -522,10 +617,78 @@ impl<'a> Interpreter<'a> {
             None => unreachable!("unknown function `{name}`"),
         };
         match self.call_fn(&info, args, Span::default()) {
-            Ok((v, _)) => Ok(v),
+            Ok(out) => Ok(out),
             Err(Ctl::Trap(t)) => Err(*t),
-            Err(_) => Ok(Value::Unit),
+            Err(_) => Ok((Value::Unit, Vec::new())),
         }
+    }
+
+    // ---- Invariants ----
+
+    /// Do all records inside `v` satisfy the invariants of their types?
+    pub fn is_valid(&mut self, v: &Value<'a>) -> bool {
+        if !self.has_invariants {
+            return true;
+        }
+        match v {
+            Value::List(xs) => xs.iter().all(|x| self.is_valid(x)),
+            Value::Map(m) => m.values().all(|x| self.is_valid(x)),
+            Value::Option(Some(x)) | Value::Result(Ok(x) | Err(x)) => self.is_valid(x),
+            Value::Enum(e) => e.payload.iter().all(|x| self.is_valid(x)),
+            Value::Struct(s) => {
+                s.fields.iter().all(|(_, x)| self.is_valid(x)) && self.check_invariant(s, Span::default()).is_ok()
+            }
+            _ => true,
+        }
+    }
+
+    fn check_invariant(&mut self, s: &Rc<StructVal<'a>>, span: Span) -> R<'a, ()> {
+        if !self.has_invariants {
+            return Ok(());
+        }
+        let Some(decl) = self.types.get(s.name).copied().filter(|t| !t.invariants.is_empty()) else {
+            return Ok(());
+        };
+        self.charge(1, span)?;
+        let locals = self.stack.len();
+        let saved_base = std::mem::replace(&mut self.base, locals);
+        self.stack.extend(s.fields.iter().cloned());
+        let mut result = Ok(());
+        for i in &decl.invariants {
+            result = match self.eval_bool(&i.cond) {
+                Ok(true) => continue,
+                Ok(false) => {
+                    let vars = self.explain_vars(&i.cond);
+                    let name = &decl.name;
+                    Err(self.trap_hint(
+                        "T_INVARIANT",
+                        format!("invariant of `{name}` broken: `{}` is false{vars}", format_expr_flat(&i.cond)),
+                        span,
+                        Some(format!("Rule such values out before building or changing a `{name}` (`if`, `require`, or `err`); change dependent fields together with `value with (a: ..., b: ...)`")),
+                    ))
+                }
+                Err(e) => Err(e),
+            };
+            break;
+        }
+        self.stack.truncate(locals);
+        self.base = saved_base;
+        result
+    }
+
+    /// After the place `root` + `steps` has changed: checks the records around it, innermost first.
+    fn check_around(&mut self, root: &str, steps: &[Step<'a>], span: Span) -> R<'a, ()> {
+        if !self.has_invariants {
+            return Ok(());
+        }
+        for n in (0..steps.len()).rev() {
+            let around = match self.place_mut(root, &steps[..n])? {
+                Value::Struct(s) => s.clone(),
+                _ => continue,
+            };
+            self.check_invariant(&around, span)?;
+        }
+        Ok(())
     }
 
     fn reset_stack(&mut self) {
@@ -879,6 +1042,9 @@ impl<'a> Interpreter<'a> {
             for ((root, steps), v) in places.iter().zip(finals) {
                 *self.place_mut(root, steps)? = v;
             }
+            for (root, steps) in &places {
+                self.check_around(root, steps, span)?;
+            }
             return Ok(ret);
         }
         if callee == "old" {
@@ -996,19 +1162,19 @@ impl<'a> Interpreter<'a> {
                 let root = self.resolve_place(target, &mut steps)?;
                 let Some(bin) = op.bin_op() else {
                     *self.place_mut(root, &steps)? = rhs;
-                    return Ok(());
+                    return self.check_around(root, &steps, span);
                 };
                 if let (BinOp::Add, Value::Str(tail)) = (bin, &rhs) {
                     self.charge(tail.len() as u64 / 16, span)?;
                     if let Value::Str(s) = self.place_mut(root, &steps)? {
                         Rc::make_mut(s).push_str(tail);
                     }
-                    return Ok(());
+                    return self.check_around(root, &steps, span);
                 }
                 let cur = self.place_mut(root, &steps)?.clone();
                 let next = self.eval_bin(bin, cur, rhs, span)?;
                 *self.place_mut(root, &steps)? = next;
-                Ok(())
+                self.check_around(root, &steps, span)
             }
             Stmt::If {
                 branches,
@@ -1089,7 +1255,7 @@ impl<'a> Interpreter<'a> {
             }) => {
                 let v = self.eval(scrutinee)?;
                 let locals = self.stack.len();
-                let body = self.select_arm(arms, &v);
+                let body = self.select_arm(arms, &v)?;
                 self.exec_block(body)?;
                 self.stack.truncate(locals);
                 Ok(())
@@ -1134,39 +1300,40 @@ impl<'a> Interpreter<'a> {
     }
 
     /// Finds the first matching arm and binds its variables.
-    fn select_arm(&mut self, arms: &'a [MatchArm], v: &Value<'a>) -> &'a [Stmt] {
+    fn select_arm(&mut self, arms: &'a [MatchArm], v: &Value<'a>) -> R<'a, &'a [Stmt]> {
+        let locals = self.stack.len();
         for arm in arms {
-            let hit = match (&arm.pattern, v) {
-                (Pattern::Wildcard(_), _) | (Pattern::NoneLit(_), Value::Option(None)) => true,
-                (Pattern::Bind(n, _), v) => {
-                    self.stack.push((n, v.clone()));
-                    true
+            if self.matches(&arm.pattern, v) {
+                match &arm.guard {
+                    Some(g) if !self.eval_bool(g)? => {}
+                    _ => return Ok(&arm.body),
                 }
-                (Pattern::IntLit(a, _), Value::Int(b)) => a == b,
-                (Pattern::BoolLit(a, _), Value::Bool(b)) => a == b,
-                (Pattern::StrLit(a, _), Value::Str(b)) => *a == **b,
-                (Pattern::Some(n, _), Value::Option(Some(x)))
-                | (Pattern::Ok(n, _), Value::Result(Ok(x)))
-                | (Pattern::Err(n, _), Value::Result(Err(x))) => {
-                    self.stack.push((n, (**x).clone()));
-                    true
-                }
-                (Pattern::EnumVariant { variant, bindings, .. }, Value::Enum(e)) => {
-                    let same = variant == e.variant;
-                    if same {
-                        for (n, x) in bindings.iter().zip(&e.payload) {
-                            self.stack.push((n, x.clone()));
-                        }
-                    }
-                    same
-                }
-                _ => false,
-            };
-            if hit {
-                return &arm.body;
             }
+            self.stack.truncate(locals);
         }
         unreachable!("checker guarantees exhaustive matches")
+    }
+
+    /// Tests a pattern, pushing its variables on the way (also when it fails in the end).
+    fn matches(&mut self, p: &'a Pattern, v: &Value<'a>) -> bool {
+        match (p, v) {
+            (Pattern::Wildcard(_), _) | (Pattern::NoneLit(_), Value::Option(None)) => true,
+            (Pattern::Bind(n, _), v) => {
+                self.stack.push((n, v.clone()));
+                true
+            }
+            (Pattern::IntLit(a, _), Value::Int(b)) => a == b,
+            (Pattern::BoolLit(a, _), Value::Bool(b)) => a == b,
+            (Pattern::StrLit(a, _), Value::Str(b)) => *a == **b,
+            (Pattern::Some(p, _), Value::Option(Some(x)))
+            | (Pattern::Ok(p, _), Value::Result(Ok(x)))
+            | (Pattern::Err(p, _), Value::Result(Err(x))) => self.matches(p, x),
+            (Pattern::EnumVariant { variant, args, .. }, Value::Enum(e)) => {
+                variant == e.variant && args.iter().zip(&e.payload).all(|(p, x)| self.matches(p, x))
+            }
+            (Pattern::Or(ps, _), v) => ps.iter().any(|p| self.matches(p, v)),
+            _ => false,
+        }
     }
 
     // ---- Expressions ----
@@ -1227,6 +1394,14 @@ impl<'a> Interpreter<'a> {
             },
             ExprKind::Try(inner) => match self.eval(inner)? {
                 Value::Result(Ok(v)) | Value::Option(Some(v)) => unwrap_rc(v),
+                // `?` in a test has nobody to return to: the test fails.
+                fail if self.depth == 0 => {
+                    return Err(self.trap(
+                        "T_ASSERT",
+                        format!("`{}` is `{}`", format_expr_flat(inner), clip(fail.debug_repr(), 400)),
+                        expr.span,
+                    ))
+                }
                 fail => return Err(Ctl::Return(fail)),
             },
             ExprKind::Field { base, field } => {
@@ -1275,7 +1450,7 @@ impl<'a> Interpreter<'a> {
             ExprKind::Match { scrutinee, arms } => {
                 let v = self.eval(scrutinee)?;
                 let locals = self.stack.len();
-                let body = self.select_arm(arms, &v);
+                let body = self.select_arm(arms, &v)?;
                 let out = self.eval_block(body)?;
                 self.stack.truncate(locals);
                 out
@@ -1323,10 +1498,12 @@ impl<'a> Interpreter<'a> {
                 if let Some(decl) = self.types.get(type_name.as_str()) {
                     vals.sort_by_key(|(n, _)| decl.fields.iter().position(|f| f.name == *n));
                 }
-                Value::Struct(Rc::new(StructVal {
+                let s = Rc::new(StructVal {
                     name: type_name,
                     fields: vals,
-                }))
+                });
+                self.check_invariant(&s, expr.span)?;
+                Value::Struct(s)
             }
             ExprKind::WithUpdate { base, updates } => {
                 let mut v = self.eval(base)?;
@@ -1336,6 +1513,9 @@ impl<'a> Interpreter<'a> {
                         let slot = Rc::make_mut(s).fields.iter_mut().find(|(f, _)| f == n);
                         slot.expect("checked field").1 = x;
                     }
+                }
+                if let Value::Struct(s) = &v {
+                    self.check_invariant(s, expr.span)?;
                 }
                 v
             }
@@ -1574,12 +1754,15 @@ impl<'a> Interpreter<'a> {
         };
         match bad_index {
             Some((i, len)) => Err(self.index_error(i, len, span)),
-            None => Ok(out),
+            None => {
+                self.check_around(root, &steps, span)?;
+                Ok(out)
+            }
         }
     }
 
     fn write_out(&mut self, text: &str) {
-        if self.config.capture_output {
+        if self.world.is_some() {
             self.output.push_str(text);
         } else {
             // A closed pipe (`blocks run x | head`) is not the program's fault.
@@ -1593,10 +1776,6 @@ impl<'a> Interpreter<'a> {
         if let Some(cap) = crate::builtins::lookup(name).first().and_then(|b| b.capability()) {
             self.check_cap(cap, name, span)?;
         }
-        let io_result = |r: std::io::Result<()>| match r {
-            Ok(()) => Value::ok(Unit),
-            Err(e) => Value::err(Value::str(e.to_string())),
-        };
         Ok(match (name, vals.as_slice()) {
             // ---- Effects ----
             ("print", [v]) => {
@@ -1608,7 +1787,7 @@ impl<'a> Interpreter<'a> {
                 Unit
             }
             ("eprintln", [v]) => {
-                if self.config.capture_output {
+                if self.world.is_some() {
                     self.write_out(&format!("{}\n", v.display()));
                 } else {
                     let _ = writeln!(std::io::stderr(), "{}", v.display());
@@ -1616,44 +1795,76 @@ impl<'a> Interpreter<'a> {
                 Unit
             }
             ("read_line", []) => {
-                let mut line = String::new();
-                let n = if self.config.capture_output {
-                    0
-                } else {
-                    let _ = std::io::stdout().flush();
-                    std::io::stdin().lock().read_line(&mut line).unwrap_or(0)
+                let line = match &mut self.world {
+                    Some(w) => w.read_line(),
+                    None => {
+                        let _ = std::io::stdout().flush();
+                        let mut line = String::new();
+                        let n = std::io::stdin().lock().read_line(&mut line).unwrap_or(0);
+                        (n > 0).then(|| line.trim_end_matches(['\n', '\r']).to_string())
+                    }
                 };
-                if n == 0 {
-                    Option(None)
-                } else {
-                    Value::some(Value::str(line.trim_end_matches(['\n', '\r'])))
+                Option(line.map(|l| Rc::new(Value::str(l))))
+            }
+            ("read_file", [Str(p)]) => {
+                let text = match &mut self.world {
+                    Some(w) => w.read_file(p),
+                    None => fs::read_to_string(p.as_str()).map_err(|e| e.to_string()),
+                };
+                match text {
+                    Ok(s) => Value::ok(Value::str(s)),
+                    Err(e) => Value::err(Value::str(e)),
                 }
             }
-            ("read_file", [Str(p)]) => match fs::read_to_string(p.as_str()) {
-                Ok(s) => Value::ok(Value::str(s)),
-                Err(e) => Value::err(Value::str(e.to_string())),
-            },
-            ("file_exists", [Str(p)]) => Bool(std::path::Path::new(p.as_str()).exists()),
-            ("write_file", [Str(p), Str(t)]) => io_result(fs::write(p.as_str(), t.as_bytes())),
-            ("append_file", [Str(p), Str(t)]) => io_result(
-                OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(p.as_str())
-                    .and_then(|mut f| f.write_all(t.as_bytes())),
-            ),
+            ("file_exists", [Str(p)]) => Bool(match &mut self.world {
+                Some(w) => w.file_exists(p),
+                None => std::path::Path::new(p.as_str()).exists(),
+            }),
+            ("write_file" | "append_file", [Str(p), Str(t)]) => {
+                let append = name == "append_file";
+                let done = match &mut self.world {
+                    Some(w) => w.write_file(p, t, append),
+                    None if append => OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(p.as_str())
+                        .and_then(|mut f| f.write_all(t.as_bytes()))
+                        .map_err(|e| e.to_string()),
+                    None => fs::write(p.as_str(), t.as_bytes()).map_err(|e| e.to_string()),
+                };
+                match done {
+                    Ok(()) => Value::ok(Unit),
+                    Err(e) => Value::err(Value::str(e)),
+                }
+            }
             ("env_get", [Str(k)]) => {
                 // `std::env::var` panics on names that cannot exist, such as "" or "A=B".
                 let valid = !k.is_empty() && !k.contains(['=', '\0']);
-                let v = if valid { std::env::var(k.as_str()).ok() } else { None };
+                let v = match &mut self.world {
+                    Some(w) => w.env_get(k),
+                    None if valid => std::env::var(k.as_str()).ok(),
+                    None => None,
+                };
                 Option(v.map(|v| Rc::new(Value::str(v))))
             }
-            ("args", []) => Value::list(self.config.cli_args.iter().map(Value::str).collect()),
-            ("now_ms", []) => Int(SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_millis() as i64)
-                .unwrap_or(0)),
-            ("now_ns", []) => Int(self.start_instant.elapsed().as_nanos() as i64),
+            ("args", []) => {
+                let args = match &mut self.world {
+                    Some(w) => w.args(),
+                    None => self.config.cli_args.clone(),
+                };
+                Value::list(args.into_iter().map(Value::str).collect())
+            }
+            ("now_ms", []) => Int(match &mut self.world {
+                Some(w) => w.now_ms(),
+                None => SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_millis() as i64)
+                    .unwrap_or(0),
+            }),
+            ("now_ns", []) => Int(match &mut self.world {
+                Some(w) => w.now_ns(),
+                None => self.start_instant.elapsed().as_nanos() as i64,
+            }),
             ("rand_int", [Int(lo), Int(hi)]) => {
                 if lo > hi {
                     return Err(self.trap(
@@ -1667,6 +1878,26 @@ impl<'a> Interpreter<'a> {
             }
 
             // ---- Testing ----
+            ("printed", []) => {
+                let from = std::mem::replace(&mut self.printed_upto, self.output.len());
+                Value::str(&self.output[from..])
+            }
+            ("given_args" | "given_env" | "given_stdin" | "given_time", _) => {
+                let text = |v: &Value| match v {
+                    Str(s) => s.to_string(),
+                    v => v.display(),
+                };
+                if let Some(w) = &mut self.world {
+                    match (name, vals.as_slice()) {
+                        ("given_args", [List(xs)]) => w.set_args(xs.iter().map(text).collect()),
+                        ("given_env", [k, v]) => w.set_env(&text(k), &text(v)),
+                        ("given_time", [Int(ms)]) => w.set_time(*ms),
+                        (_, [t]) => w.set_stdin(&text(t)),
+                        _ => {}
+                    }
+                }
+                Unit
+            }
             ("assert_eq", [a, b]) => {
                 if a != b {
                     return Err(self.trap(

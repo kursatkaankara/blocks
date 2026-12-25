@@ -10,7 +10,7 @@ use std::path::Path;
 use std::process::Command;
 
 use crate::ast::*;
-use crate::checker::{is_true_literal, CheckedProgram, Ty};
+use crate::checker::{is_true_literal, CheckedProgram, FnSig, Ty};
 use crate::fmt::format_expr_flat;
 use crate::interp::MAX_LIST_LEN;
 use crate::span::{Span, SpanKey};
@@ -25,6 +25,8 @@ pub fn emit_rust(prog: &Program, checked: &CheckedProgram) -> String {
         scopes: Vec::new(),
         olds: HashMap::new(),
         moved: BTreeSet::new(),
+        hoisted: HashMap::new(),
+        loops: Vec::new(),
         block: String::new(),
         temps: 0,
     };
@@ -146,6 +148,10 @@ struct Codegen<'a> {
     olds: HashMap<SpanKey, String>,
     /// The variable reads in `x = ...x...` that may take the old value instead of copying it.
     moved: BTreeSet<SpanKey>,
+    /// Temporaries holding the index expressions of the place being changed.
+    hoisted: HashMap<SpanKey, String>,
+    /// Labels of the enclosing loops, innermost last.
+    loops: Vec<String>,
     block: String,
     temps: usize,
 }
@@ -166,7 +172,21 @@ fn rust_ty(t: &Ty) -> String {
         Ty::Option(a) => format!("Option<{}>", rust_ty(a)),
         Ty::Result(o, e) => format!("Result<{}, {}>", rust_ty(o), rust_ty(e)),
         Ty::Struct(n) | Ty::Enum(n) => format!("T_{n}"),
+        Ty::Param(n) => format!("G_{n}"),
     }
+}
+
+/// `<G_T: __Val, G_K: __Val + Ord>` for a generic function.
+fn rust_generics(sig: &FnSig) -> String {
+    if sig.type_params.is_empty() {
+        return String::new();
+    }
+    let bounds: Vec<String> = sig
+        .type_params
+        .iter()
+        .map(|p| format!("G_{p}: __Val{}", if sig.key_params.contains(p) { " + Ord" } else { "" }))
+        .collect();
+    format!("<{}>", bounds.join(", "))
 }
 
 /// Rust source for a string literal with exactly these characters.
@@ -249,6 +269,12 @@ impl<'a> Codegen<'a> {
                 "impl __Show for T_{n} {{ fn debug(&self, o: &mut String) {{ {body} o.push(')'); }} }}\n\n"
             ));
         }
+        for item in &self.prog.items {
+            if let Item::Type(t) = item {
+                self.block = item.block_id();
+                out.push_str(&self.invariant_check(t));
+            }
+        }
 
         let enums: Vec<_> = self.checked.enums.values().cloned().collect();
         for e in &enums {
@@ -309,6 +335,35 @@ impl<'a> Codegen<'a> {
         out
     }
 
+    /// `i_Name(&value, location)` stops the program if an invariant of the type does not hold.
+    fn invariant_check(&mut self, t: &TypeDecl) -> String {
+        if t.invariants.is_empty() {
+            return String::new();
+        }
+        let owner = Ty::Struct(t.name.clone());
+        self.scopes = vec![HashMap::new()];
+        for f in &t.fields {
+            let place = self.field_place("__v", &owner, &f.name);
+            self.define(&f.name, place, false);
+        }
+        let mut out = format!("fn i_{0}(__v: &T_{0}, __loc: __Loc) {{\n", t.name);
+        for i in &t.invariants {
+            let cond = self.owned(&i.cond, 1);
+            let vars = self.explain_vars(&i.cond);
+            out.push_str(&format!(
+                "    if !({cond}) {{ __trap(\"T_INVARIANT\", __loc, format!(\"invariant of `{}` broken: `{}` is false{{}}\", {vars})) }}\n",
+                t.name,
+                template(&format_expr_flat(&i.cond))
+            ));
+        }
+        out.push_str("}\n\n");
+        out
+    }
+
+    fn has_invariant(&self, t: &Ty) -> bool {
+        matches!(t, Ty::Struct(n) if self.checked.structs.get(n).map_or(false, |s| s.has_invariant))
+    }
+
     fn field_ty(&self, owner: &str, field: &str, t: &Ty) -> String {
         if self.is_boxed(owner, field) {
             format!("Box<{}>", rust_ty(t))
@@ -360,7 +415,8 @@ impl<'a> Codegen<'a> {
         }
         let params = params.join(", ");
         let ret = rust_ty(&sig.ret);
-        let mut out = format!("fn f_{}({params}) -> {ret} {{\n", f.name);
+        let generics = rust_generics(&sig);
+        let mut out = format!("fn f_{}{generics}({params}) -> {ret} {{\n", f.name);
 
         for r in &f.requires {
             let cond = self.owned(&r.cond, 1);
@@ -434,7 +490,7 @@ impl<'a> Codegen<'a> {
         self.scopes.pop();
         out.push_str(&format!("    {close}\n    __ret\n}}\n\n"));
 
-        out.push_str(&format!("fn f_{}__body({params}) -> {ret} {{\n", f.name));
+        out.push_str(&format!("fn f_{}__body{generics}({params}) -> {ret} {{\n", f.name));
         self.scopes.push(HashMap::new());
         out.push_str(&self.fn_body(f, &sig.ret));
         self.scopes.pop();
@@ -474,6 +530,24 @@ impl<'a> Codegen<'a> {
         let s = f(self);
         self.scopes.pop();
         s
+    }
+
+    /// The label of a new loop and its body, in which `break` and `continue` refer to that label.
+    fn loop_body(&mut self, f: impl FnOnce(&mut Self) -> String) -> (String, String) {
+        let label = self.label("l");
+        self.loops.push(label.clone());
+        let b = self.scoped(f);
+        self.loops.pop();
+        (label, b)
+    }
+
+    fn loop_label(&self) -> &str {
+        self.loops.last().map(String::as_str).unwrap_or("")
+    }
+
+    fn label(&mut self, prefix: &str) -> String {
+        self.temps += 1;
+        format!("'{prefix}{}", self.temps)
     }
 
     fn stmts(&mut self, stmts: &[Stmt], ind: usize) -> String {
@@ -584,8 +658,8 @@ impl<'a> Codegen<'a> {
                 } else {
                     format!("while {}", self.owned(cond, ind))
                 };
-                let b = self.scoped(|s| s.stmts(body, ind + 1));
-                format!("{p}{head} {{\n{b}{p}}}\n")
+                let (l, b) = self.loop_body(|s| s.stmts(body, ind + 1));
+                format!("{p}{l}: {head} {{\n{b}{p}}}\n")
             }
             Stmt::ForRange {
                 var,
@@ -599,11 +673,11 @@ impl<'a> Codegen<'a> {
                 let z = self.owned(end, ind);
                 let op = if *inclusive { "..=" } else { ".." };
                 let v = local_name(var);
-                let b = self.scoped(|s| {
+                let (l, b) = self.loop_body(|s| {
                     s.define(var, v.clone(), true);
                     s.stmts(body, ind + 1)
                 });
-                format!("{p}for {v} in {a}{op}{z} {{\n{b}{p}}}\n")
+                format!("{p}{l}: for {v} in {a}{op}{z} {{\n{b}{p}}}\n")
             }
             Stmt::ForIn {
                 var, iter, body, ..
@@ -617,11 +691,11 @@ impl<'a> Codegen<'a> {
                 let src = if changed { self.owned(iter, ind) } else { self.operand(iter, ind) };
                 let v = local_name(var);
                 let (bind, place) = ref_binding(&v, &elem);
-                let b = self.scoped(|s| {
+                let (l, b) = self.loop_body(|s| {
                     s.define(var, place, false);
                     s.stmts(body, ind + 1)
                 });
-                format!("{p}for {v} in ({src}).iter() {{{bind}\n{b}{p}}}\n")
+                format!("{p}{l}: for {v} in ({src}).iter() {{{bind}\n{b}{p}}}\n")
             }
             Stmt::Return { value, .. } => match value {
                 Some(e) => format!("{p}return {};\n", self.returned(e, ind)),
@@ -632,8 +706,8 @@ impl<'a> Codegen<'a> {
                 message,
                 span,
             } => self.assert(cond, message.as_ref(), *span, ind),
-            Stmt::Break(_) => format!("{p}break;\n"),
-            Stmt::Continue(_) => format!("{p}continue;\n"),
+            Stmt::Break(_) => format!("{p}break {};\n", self.loop_label()),
+            Stmt::Continue(_) => format!("{p}continue {};\n", self.loop_label()),
             Stmt::Expr(Expr {
                 kind: ExprKind::Match { scrutinee, arms },
                 ..
@@ -660,23 +734,24 @@ impl<'a> Codegen<'a> {
         let t = self.ty(target);
         let mut pre = String::new();
         let place = self.place_mut(target, ind, &mut pre);
+        let checks = self.checks_around(target, span);
         let simple = pre.is_empty();
         let Some(bin) = op.bin_op() else {
             return if simple {
-                format!("{p}{place} = {rhs};\n")
+                format!("{p}{place} = {rhs};{checks}\n")
             } else {
-                format!("{p}{{ let __r = {rhs}; {pre}{place} = __r; }}\n")
+                format!("{p}{{ let __r = {rhs}; {pre}{place} = __r;{checks} }}\n")
             };
         };
         if t == Ty::Str {
-            return format!("{p}{{ let __r = {rhs}; {pre}{place}.push_str(&__r); }}\n");
+            return format!("{p}{{ let __r = {rhs}; {pre}{place}.push_str(&__r);{checks} }}\n");
         }
         if simple && matches!(target.kind, ExprKind::Ident(_)) {
             let next = self.arith(bin, &t, &place, &rhs, span);
             return format!("{p}{place} = {next};\n");
         }
         let next = self.arith(bin, &t, "*__p", "__r", span);
-        format!("{p}{{ let __r = {rhs}; {pre}let __p = &mut {place}; *__p = {next}; }}\n")
+        format!("{p}{{ let __r = {rhs}; {pre}let __p = &mut {place}; *__p = {next};{checks} }}\n")
     }
 
     fn assert(&mut self, cond: &Expr, message: Option<&Expr>, span: Span, ind: usize) -> String {
@@ -773,11 +848,46 @@ impl<'a> Codegen<'a> {
                 } else {
                     let t = self.temp();
                     pre.push_str(&format!("let {t} = {i}; "));
+                    self.hoisted.insert(index.span.key(), t.clone());
                     t
                 };
                 format!("(*__at_mut(&mut {b}, {i}, {}))", self.loc(e.span))
             }
             _ => self.place(e, ind).unwrap_or_else(|| "()".to_string()),
+        }
+    }
+
+    /// Statements that check the records around a place that has just been changed, innermost
+    /// first. Relies on `place_mut` having hoisted the index expressions of the same place.
+    fn checks_around(&mut self, e: &Expr, span: Span) -> String {
+        let mut out = String::new();
+        let mut cur = e;
+        while let ExprKind::Field { base, .. } | ExprKind::Index { base, .. } = &cur.kind {
+            let t = self.ty(base);
+            if let (Ty::Struct(n), true) = (&t, self.has_invariant(&t)) {
+                out.push_str(&format!(" i_{n}(&{}, {});", self.place_again(base), self.loc(span)));
+            }
+            cur = base;
+        }
+        out
+    }
+
+    /// The place text for an expression whose indices `place_mut` has already evaluated.
+    fn place_again(&mut self, e: &Expr) -> String {
+        match &e.kind {
+            ExprKind::Field { base, field } => {
+                let b = self.place_again(base);
+                self.field_place(&b, &self.ty(base), field)
+            }
+            ExprKind::Index { base, index } => {
+                let b = self.place_again(base);
+                let i = match self.hoisted.get(&index.span.key()) {
+                    Some(t) => t.clone(),
+                    None => self.owned(index, 0),
+                };
+                format!("(*__at(&{b}, {i}, {}))", self.loc(e.span))
+            }
+            _ => self.place(e, 0).unwrap_or_else(|| "()".to_string()),
         }
     }
 
@@ -885,7 +995,12 @@ impl<'a> Codegen<'a> {
                         format!("v_{n}: {}", self.boxed_value(type_name, n, v))
                     })
                     .collect();
-                format!("T_{type_name} {{ {} }}", fs.join(", "))
+                let value = format!("T_{type_name} {{ {} }}", fs.join(", "));
+                if self.has_invariant(&Ty::Struct(type_name.clone())) {
+                    format!("{{ let __v = {value}; i_{type_name}(&__v, {}); __v }}", self.loc(e.span))
+                } else {
+                    value
+                }
             }
             ExprKind::WithUpdate { base, updates } => {
                 let t = self.ty(e);
@@ -894,6 +1009,9 @@ impl<'a> Codegen<'a> {
                     let v = self.owned(v, ind);
                     let place = self.field_place("__b", &t, n);
                     out.push_str(&format!("{place} = {v}; "));
+                }
+                if let (Ty::Struct(n), true) = (&t, self.has_invariant(&t)) {
+                    out.push_str(&format!("i_{n}(&__b, {}); ", self.loc(e.span)));
                 }
                 out.push_str("__b }");
                 out
@@ -988,13 +1106,24 @@ impl<'a> Codegen<'a> {
         let t = self.ty(scrutinee);
         // Pattern variables borrow from the scrutinee, so copy it if an arm changes it.
         let changed = scrutinee.place_root().map_or(false, |r| {
-            arms.iter().any(|a| mutates_var(&a.body, r))
+            arms.iter().any(|a| {
+                mutates_var(&a.body, r)
+                    || a.guard.as_ref().map_or(false, |g| mutates_var(&[Stmt::Expr(g.clone())], r))
+            })
         });
         let src = if changed || is_copy(&t) {
             self.owned(scrutinee, ind)
         } else {
             self.operand(scrutinee, ind)
         };
+        // Nested patterns may look through boxes and into text, which Rust patterns cannot.
+        let native = |p: &Pattern| match p {
+            Pattern::Or(ps, _) => ps.iter().all(Pattern::is_flat),
+            p => p.is_flat(),
+        };
+        if !arms.iter().all(|a| native(&a.pattern)) {
+            return self.match_steps(&src, &t, arms, ind, value);
+        }
         let head = match &t {
             Ty::Str => format!("({src}).as_str()"),
             t if is_copy(t) => src,
@@ -1005,98 +1134,184 @@ impl<'a> Codegen<'a> {
         for arm in arms {
             self.scopes.push(HashMap::new());
             let (pat, binds) = self.pattern(&arm.pattern, &t);
-            let body = if value {
-                self.value_block(&arm.body, ind + 2, false)
-            } else {
-                self.stmts(&arm.body, ind + 2)
+            let guard = match &arm.guard {
+                Some(g) => format!(" if {{{binds} {} }}", self.owned(g, ind + 1)),
+                None => String::new(),
             };
+            let body = self.arm_body(arm, ind + 2, value);
             self.scopes.pop();
-            out.push_str(&format!("{p}{pat} => {{{binds}\n{body}{p}}}\n"));
+            out.push_str(&format!("{p}{pat}{guard} => {{{binds}\n{body}{p}}}\n"));
         }
         // Str/Int matches always end in a catch-all arm; the checker guarantees the rest.
         out.push_str(&format!("{}}}", pad(ind)));
         out
     }
 
-    /// Returns the Rust pattern and the statements that turn references to copyable values into
-    /// plain variables.
+    fn arm_body(&mut self, arm: &MatchArm, ind: usize, value: bool) -> String {
+        if value {
+            self.value_block(&arm.body, ind, false)
+        } else {
+            self.stmts(&arm.body, ind)
+        }
+    }
+
+    /// A match as a sequence of tests: each arm is a labelled block that is left on a mismatch.
+    fn match_steps(&mut self, src: &str, t: &Ty, arms: &[MatchArm], ind: usize, value: bool) -> String {
+        let whole = self.label("m");
+        let root = self.temp();
+        let (p, q) = (pad(ind + 1), pad(ind + 2));
+        let mut out = format!("{whole}: {{\n{p}let {root} = &{src};\n");
+        for arm in arms {
+            let this = self.label("a");
+            self.scopes.push(HashMap::new());
+            let mut steps = String::new();
+            self.pattern_steps(&arm.pattern, &root, t, &this, &q, &mut steps);
+            if let Some(g) = &arm.guard {
+                steps.push_str(&format!("{q}if !({}) {{ break {this} }}\n", self.owned(g, ind + 2)));
+            }
+            let body = self.arm_body(arm, ind + 3, value);
+            self.scopes.pop();
+            out.push_str(&format!("{p}{this}: {{\n{steps}{q}break {whole} {{\n{body}{q}}};\n{p}}}\n"));
+        }
+        out.push_str(&format!("{p}unreachable!()\n{}}}", pad(ind)));
+        out
+    }
+
+    /// Statements that leave block `miss` unless the value behind reference `r` matches, and that
+    /// define the variables of the pattern.
+    fn pattern_steps(&mut self, pat: &Pattern, r: &str, t: &Ty, miss: &str, p: &str, out: &mut String) {
+        match pat {
+            Pattern::Wildcard(_) => {}
+            Pattern::Bind(n, _) => {
+                let v = local_name(n);
+                let (deref, place) = if is_copy(t) { ("*", v.clone()) } else { ("", format!("(*{v})")) };
+                out.push_str(&format!("{p}let {v} = {deref}{r};\n"));
+                self.define(n, place, false);
+            }
+            _ if pat.children().iter().any(|c| !matches!(c, Pattern::Wildcard(_))) && !matches!(pat, Pattern::Or(_, _)) => {
+                let (text, parts) = self.open_pattern(pat, t);
+                out.push_str(&format!("{p}let {text} = {r} else {{ break {miss} }};\n"));
+                for (child, r, t) in parts {
+                    self.pattern_steps(child, &r, &t, miss, p, out);
+                }
+            }
+            _ => {
+                let test = self.pattern_test(pat, r, t);
+                out.push_str(&format!("{p}if !({test}) {{ break {miss} }}\n"));
+            }
+        }
+    }
+
+    /// Condition: does the value behind reference `r` match a pattern without variables?
+    fn pattern_test(&mut self, pat: &Pattern, r: &str, t: &Ty) -> String {
+        match pat {
+            Pattern::Wildcard(_) | Pattern::Bind(_, _) => "true".to_string(),
+            Pattern::IntLit(n, _) => format!("*{r} == ({n}i64)"),
+            Pattern::BoolLit(b, _) => format!("*{r} == {b}"),
+            Pattern::StrLit(s, _) => format!("{r}.as_str() == {}", lit(s)),
+            Pattern::Or(ps, _) => {
+                let tests: Vec<String> = ps.iter().map(|p| self.pattern_test(p, r, t)).collect();
+                format!("({})", tests.join(" || "))
+            }
+            _ => {
+                let (text, parts) = self.open_pattern(pat, t);
+                let tests: Vec<String> = parts
+                    .iter()
+                    .filter(|(p, _, _)| !p.is_catch_all())
+                    .map(|(p, r, t)| self.pattern_test(p, r, t))
+                    .collect();
+                let inner = if tests.is_empty() { "true".to_string() } else { tests.join(" && ") };
+                format!("(match {r} {{ {text} => {inner}, _ => false }})")
+            }
+        }
+    }
+
+    /// Rust pattern for the outermost constructor, and its non-trivial parts as
+    /// `(pattern, reference to the part, type)`.
+    fn open_pattern<'p>(&mut self, pat: &'p Pattern, t: &Ty) -> (String, Vec<(&'p Pattern, String, Ty)>) {
+        let (ctor, tys): (String, Vec<(Ty, bool)>) = match (pat, t) {
+            (Pattern::NoneLit(_), _) => ("None".to_string(), Vec::new()),
+            (Pattern::Some(_, _), Ty::Option(a)) => ("Some".to_string(), vec![((**a).clone(), false)]),
+            (Pattern::Ok(_, _), Ty::Result(a, _)) => ("Ok".to_string(), vec![((**a).clone(), false)]),
+            (Pattern::Err(_, _), Ty::Result(_, b)) => ("Err".to_string(), vec![((**b).clone(), false)]),
+            (Pattern::EnumVariant { enum_name, variant, .. }, _) => {
+                let payload = self.payload(enum_name, variant);
+                let tys = payload
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, t)| (t, self.is_boxed(enum_name, &format!("{variant}.{i}"))))
+                    .collect();
+                (format!("T_{enum_name}::V_{variant}"), tys)
+            }
+            _ => unreachable!("checked pattern"),
+        };
+        if tys.is_empty() {
+            return (ctor, Vec::new());
+        }
+        let mut names = Vec::new();
+        let mut parts = Vec::new();
+        for (child, (t, boxed)) in pat.children().iter().zip(tys) {
+            if matches!(child, Pattern::Wildcard(_)) {
+                names.push("_".to_string());
+                continue;
+            }
+            let v = self.temp();
+            parts.push((child, if boxed { format!("(&**{v})") } else { v.clone() }, t));
+            names.push(v);
+        }
+        (format!("{ctor}({})", names.join(", ")), parts)
+    }
+
+    fn payload(&self, enum_name: &str, variant: &str) -> Vec<Ty> {
+        let variants = self.checked.enums.get(enum_name).map(|e| e.variants.as_slice()).unwrap_or(&[]);
+        let fields = variants.iter().find(|(v, _)| v == variant).map(|(_, p)| p.as_slice());
+        fields.unwrap_or(&[]).iter().map(|(_, t)| t.clone()).collect()
+    }
+
+    /// For a pattern one constructor deep: the Rust pattern, and the statements that turn
+    /// references to copyable values into plain variables.
     fn pattern(&mut self, pat: &Pattern, t: &Ty) -> (String, String) {
-        let mut binds = String::new();
-        let mut bind = |this: &mut Self, name: &str, t: &Ty, boxed: bool| {
-            let v = local_name(name);
-            if boxed {
-                if is_copy(t) {
-                    binds.push_str(&format!(" let {v} = **{v};"));
-                    this.define(name, v.clone(), false);
-                } else {
-                    this.define(name, format!("(**{v})"), false);
-                }
-            } else {
-                let (b, place) = ref_binding(&v, t);
-                binds.push_str(&b);
-                this.define(name, place, false);
-            }
-            v
-        };
-        let text = match pat {
-            Pattern::Wildcard(_) => "_".to_string(),
-            Pattern::Bind(n, _) => match t {
-                // Text is matched as `&str`; re-own it so the variable is an ordinary `String`.
-                Ty::Str => {
-                    let v = local_name(n);
-                    self.define(n, v.clone(), true);
-                    return (v.clone(), format!(" let {v} = {v}.to_string();"));
-                }
-                t if is_copy(t) => {
-                    let v = local_name(n);
-                    self.define(n, v.clone(), true);
-                    v
-                }
-                t => bind(self, n, t, false),
-            },
-            Pattern::IntLit(n, _) => format!("{n}i64"),
-            Pattern::BoolLit(b, _) => b.to_string(),
-            Pattern::StrLit(s, _) => lit(s),
-            Pattern::NoneLit(_) => "None".to_string(),
-            Pattern::Some(n, _) | Pattern::Ok(n, _) | Pattern::Err(n, _) => {
-                let (ctor, inner) = match (pat, t) {
-                    (Pattern::Some(_, _), Ty::Option(a)) => ("Some", (**a).clone()),
-                    (Pattern::Ok(_, _), Ty::Result(a, _)) => ("Ok", (**a).clone()),
-                    (_, Ty::Result(_, b)) => ("Err", (**b).clone()),
-                    _ => ("Some", Ty::Unknown),
-                };
-                format!("{ctor}({})", bind(self, n, &inner, false))
-            }
-            Pattern::EnumVariant {
-                enum_name,
-                variant,
-                bindings,
-                ..
-            } => {
-                let payload = self
-                    .checked
-                    .enums
-                    .get(enum_name)
-                    .and_then(|e| e.variants.iter().find(|(v, _)| v == variant))
-                    .map(|(_, p)| p.clone())
-                    .unwrap_or_default();
-                if payload.is_empty() {
-                    format!("T_{enum_name}::V_{variant}")
-                } else {
-                    let vs: Vec<String> = bindings
-                        .iter()
-                        .zip(&payload)
-                        .enumerate()
-                        .map(|(i, (n, (_, t)))| {
-                            let boxed = self.is_boxed(enum_name, &format!("{variant}.{i}"));
-                            bind(self, n, t, boxed)
-                        })
-                        .collect();
-                    format!("T_{enum_name}::V_{variant}({})", vs.join(", "))
+        match pat {
+            Pattern::Wildcard(_) => ("_".to_string(), String::new()),
+            Pattern::Bind(n, _) => {
+                let v = local_name(n);
+                match t {
+                    // Text is matched as `&str`; re-own it so the variable is an ordinary `String`.
+                    Ty::Str => {
+                        self.define(n, v.clone(), true);
+                        (v.clone(), format!(" let {v} = {v}.to_string();"))
+                    }
+                    t if is_copy(t) => {
+                        self.define(n, v.clone(), true);
+                        (v, String::new())
+                    }
+                    _ => {
+                        self.define(n, format!("(*{v})"), false);
+                        (v, String::new())
+                    }
                 }
             }
-        };
-        (text, binds)
+            Pattern::IntLit(n, _) => (format!("{n}i64"), String::new()),
+            Pattern::BoolLit(b, _) => (b.to_string(), String::new()),
+            Pattern::StrLit(s, _) => (lit(s), String::new()),
+            Pattern::Or(ps, _) => {
+                let texts: Vec<String> = ps.iter().map(|p| self.pattern(p, t).0).collect();
+                (texts.join(" | "), String::new())
+            }
+            _ => {
+                let (text, parts) = self.open_pattern(pat, t);
+                let mut binds = String::new();
+                for (child, r, t) in parts {
+                    if let Pattern::Bind(n, _) = child {
+                        let v = local_name(n);
+                        let (deref, place) = if is_copy(&t) { ("*", v.clone()) } else { ("", format!("(*{v})")) };
+                        binds.push_str(&format!(" let {v} = {deref}{r};"));
+                        self.define(n, place, false);
+                    }
+                }
+                (text, binds)
+            }
+        }
     }
 
     // ---- Pipelines ----
@@ -1104,6 +1319,7 @@ impl<'a> Codegen<'a> {
     fn pipe(&mut self, lhs: &Expr, stage: &PipeStage, e: &Expr, ind: usize) -> String {
         if let PipeStage::Call { callee, extra_args } = stage {
             let first = CallArg {
+                name: None,
                 is_inout: false,
                 expr: lhs.clone(),
                 span: lhs.span,
@@ -1197,12 +1413,15 @@ impl<'a> Codegen<'a> {
     fn call(&mut self, callee: &str, args: &[&CallArg], span: Span, ind: usize) -> String {
         if let Some(sig) = self.checked.fns.get(callee).cloned() {
             let mut pre = String::new();
+            let mut checks = String::new();
             let vs: Vec<String> = args
                 .iter()
                 .zip(&sig.params)
                 .map(|(a, (_, t, inout))| {
                     if *inout {
-                        format!("&mut {}", self.place_mut(&a.expr, ind, &mut pre))
+                        let place = self.place_mut(&a.expr, ind, &mut pre);
+                        checks.push_str(&self.checks_around(&a.expr, span));
+                        format!("&mut {place}")
                     } else if is_copy(t) {
                         self.owned(&a.expr, ind)
                     } else {
@@ -1211,7 +1430,11 @@ impl<'a> Codegen<'a> {
                 })
                 .collect();
             let call = format!("f_{callee}({})", vs.join(", "));
-            return if pre.is_empty() { call } else { format!("{{ {pre}{call} }}") };
+            return match (pre.is_empty(), checks.is_empty()) {
+                (true, true) => call,
+                (false, true) => format!("{{ {pre}{call} }}"),
+                _ => format!("{{ {pre}let __res = {call};{checks} __res }}"),
+            };
         }
         if args.is_empty() && self.checked.structs.contains_key(callee) {
             return format!("T_{callee} {{}}");
@@ -1233,6 +1456,7 @@ impl<'a> Codegen<'a> {
             vals.push(format!("__a{i}"));
         }
         let loc = self.loc(span);
+        let checks = self.checks_around(&args[0].expr, span);
         let op = match name {
             "push" => format!("{place}.push(__a0);"),
             "pop" => format!("{place}.pop()"),
@@ -1242,7 +1466,13 @@ impl<'a> Codegen<'a> {
             "map_remove" if key_is_str => format!("{place}.remove(__a0.as_str())"),
             _ => format!("{place}.remove(&__a0)"),
         };
-        format!("{{ {pre}{op} }}")
+        if checks.is_empty() {
+            format!("{{ {pre}{op} }}")
+        } else if op.ends_with(';') {
+            format!("{{ {pre}{op}{checks} }}")
+        } else {
+            format!("{{ {pre}let __res = {op};{checks} __res }}")
+        }
     }
 
     fn builtin(&mut self, name: &str, args: &[&CallArg], span: Span, ind: usize) -> String {

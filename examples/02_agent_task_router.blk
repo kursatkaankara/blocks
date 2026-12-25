@@ -16,6 +16,8 @@ type AgentLedger
     executed_steps: Int
     halted: Bool
     final_note: Str
+    invariant remaining_budget >= 0
+    invariant executed_steps >= 0
 end
 
 fn new_ledger(budget: Int) -> AgentLedger ! Str
@@ -98,17 +100,29 @@ fn main() uses io
 end
 
 test "ledger_budget_and_exhaustive_dispatch"
-    mut ledger = unwrap_or(
-        new_ledger(1000),
-        AgentLedger(remaining_budget: 0, executed_steps: 0, halted: true, final_note: ""),
+    mut ledger = new_ledger(1000)?
+    assert_eq(
+        ledger,
+        AgentLedger(remaining_budget: 1000, executed_steps: 0, halted: false, final_note: "running"),
     )
     mut counts: Map[Str, Int] = #{}
     assert is_ok(execute_step(inout ledger, inout counts, StepCommand.SearchCode("ast", 300)))
     assert_eq(ledger.remaining_budget, 700)
+    assert_eq(ledger.executed_steps, 1)
     assert_eq(map_get(counts, "search"), some 1)
     let over = execute_step(inout ledger, inout counts, StepCommand.ApplyPatch("fn:main", 900))
     assert is_err(over)
     assert_eq(ledger.remaining_budget, 700)
+end
+
+test "budget limits"
+    assert_eq(new_ledger(0), err "budget must be positive")
+    assert is_ok(new_ledger(MAX_TOKEN_BUDGET))
+    assert_eq(new_ledger(MAX_TOKEN_BUDGET + 1), err "budget exceeds MAX_TOKEN_BUDGET")
+    mut ledger = new_ledger(5)?
+    assert_eq(charge_budget(inout ledger, 5), ok ())
+    assert_eq(charge_budget(inout ledger, 0), ok ())
+    assert_eq(ledger.executed_steps, 2)
 end
 
 test "every_command_is_counted_until_the_plan_finishes"

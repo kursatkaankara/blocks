@@ -11,11 +11,12 @@ use crate::diag::{Diagnostic, Severity};
 use crate::fuzz::{fuzz_program, Counterexample, FuzzOutcome, FuzzStatus};
 use crate::interp::{coverage_points, run_tests, TestOutcome};
 use crate::json::Json;
+use crate::pin::{pin_program, PinOutcome};
 use crate::span::{SourceMap, Span};
 
 #[derive(Debug, Clone, Copy)]
 pub struct VerifyOptions {
-    /// Try generated inputs on pure functions.
+    /// Call functions with generated inputs, and look for behaviour that no test pins down.
     pub fuzz: bool,
     /// Treat warnings and untested code as failures.
     pub strict: bool,
@@ -48,6 +49,7 @@ pub struct Report {
     pub tests: Vec<TestOutcome>,
     pub fuzz: Vec<FuzzOutcome>,
     pub coverage: Vec<FnCoverage>,
+    pub pins: Vec<PinOutcome>,
     pub next_action: String,
     pub sources: SourceMap,
 }
@@ -55,7 +57,19 @@ pub struct Report {
 pub fn verify_path(path: &Path, opts: VerifyOptions) -> Report {
     match Module::open(path) {
         Ok(m) => verify_module(&m, opts, &|_| true, Vec::new()),
-        Err(f) => check_failed(f),
+        Err(f) => {
+            let text = f.sources.text(0);
+            let fixable = f.diagnostics.iter().filter(|d| crate::fix::is_fixable(d, text)).count();
+            let all = f.diagnostics.len();
+            let mut r = check_failed(f);
+            if fixable > 0 {
+                r.next_action = format!(
+                    "Run `blocks fix {}`: it repairs {fixable} of the {all} error(s) itself and reports what is left.",
+                    path.display()
+                );
+            }
+            r
+        }
     }
 }
 
@@ -78,6 +92,7 @@ pub fn check_failed(f: Failure) -> Report {
         tests: Vec::new(),
         fuzz: Vec::new(),
         coverage: Vec::new(),
+        pins: Vec::new(),
         sources: f.sources,
     }
 }
@@ -138,21 +153,24 @@ pub fn verify_module(
         d.message = format!("generated input breaks `{}`: `{}` -> {}", f.id, ce.call, d.message);
         // Whoever broke an `ensure` is at fault; every other trap is up to the called function.
         let owner = if ce.trap.code == "T_ENSURE" { &ce.trap.block_id } else { &f.id };
+        let (either, advice) = if ce.from_outside {
+            ("H", format!("andle this case in `{owner}`: files, arguments, and input can contain anything"))
+        } else {
+            ("Either h", format!("andle this input in `{owner}`, or rule it out with a `require` there"))
+        };
         d.fix_hint = Some(format!(
-            "Either handle this input in `{owner}`, or rule it out with a `require` there. If you handle it, keep this test:\n{}",
+            "{either}{advice}. If you handle it, keep this test:\n{}",
             ce.regression_test.trim_end()
         ));
         if next_action.is_empty() {
-            next_action = format!(
-                "`{}` fails: handle this input in `{owner}`, or rule it out with a `require` there. Then verify again.",
-                ce.call
-            );
+            next_action = format!("`{}` fails: h{advice}. Then verify again.", ce.call);
         }
         errors.push(d);
     }
     let fuzz_ok = tests_ok && errors.is_empty();
 
     let mut coverage = Vec::new();
+    let mut untested = Vec::new();
     for item in &prog.items {
         let Item::Fn(f) = item else { continue };
         if f.span.file != 0 || f.name == "main" {
@@ -165,6 +183,7 @@ pub fn verify_module(
         lines.sort_unstable();
         lines.dedup();
         if !points.is_empty() && missed.len() == points.len() {
+            untested.push(id.clone());
             warnings.push(
                 Diagnostic::warning("W_UNTESTED", format!("no test executes `{id}`"), f.span)
                     .with_block(id.clone())
@@ -189,6 +208,13 @@ pub fn verify_module(
             uncovered_lines: lines,
         });
     }
+
+    let pins = if opts.fuzz && fuzz_ok {
+        pin_program(prog, &m.checked, &|id| fuzz_only(id) && !untested.iter().any(|u| u == id))
+    } else {
+        Vec::new()
+    };
+    warnings.extend(pins.iter().filter_map(unpinned));
 
     let strict_ok = !opts.strict || warnings.is_empty();
     let stage = match (tests_ok, fuzz_ok, strict_ok) {
@@ -217,9 +243,30 @@ pub fn verify_module(
         tests: run.outcomes,
         fuzz,
         coverage,
+        pins,
         next_action,
         sources: m.sources().clone(),
     }
+}
+
+/// A test suite that would accept a slightly different function does not say what is right.
+fn unpinned(p: &PinOutcome) -> Option<Diagnostic> {
+    let first = p.findings.first()?;
+    let name = p.id.trim_start_matches("fn:");
+    let changes: Vec<String> = p
+        .findings
+        .iter()
+        .map(|f| format!("line {}, {}: `{}` then {} instead of {}", f.span.line, f.change, f.call, f.changed_result, f.result.split_once(' ').map_or("", |(_, r)| r)))
+        .collect();
+    let d = Diagnostic::warning(
+        "W_UNPINNED",
+        format!("no test or contract would notice these changes to `{}`:\n  {}", p.id, changes.join("\n  ")),
+        first.span,
+    );
+    Some(d.with_block(p.id.clone()).with_hint(format!(
+        "Decide from the specification which result is right. Where the code is right, pin it (or state the rule as an `ensure`); where it is not, fix `{name}`:\n{}",
+        p.tests.trim_end()
+    )))
 }
 
 impl Report {
@@ -295,7 +342,15 @@ impl Report {
             ("tests_passed", Json::Int((self.tests.len() - failed.len()) as i64)),
             ("tests_failed", Json::strs(failed)),
             ("functions_fuzzed", Json::Int(self.fuzz.len() as i64)),
+            ("changes_noticed", Json::str(self.noticed())),
         ]
+    }
+
+    /// How many small changes to the code some test or contract notices, e.g. `41/44`.
+    fn noticed(&self) -> String {
+        let all: usize = self.pins.iter().map(|p| p.changes).sum();
+        let missed: usize = self.pins.iter().map(|p| p.unnoticed).sum();
+        format!("{}/{all}", all - missed)
     }
 
     pub fn to_human(&self) -> String {
@@ -321,6 +376,9 @@ impl Report {
                 .fold((0, 0), |(h, t), c| (h + c.covered, t + c.total));
             if all > 0 {
                 out.push_str(&format!("coverage: {}% of statements ({hit}/{all})\n", hit * 100 / all));
+            }
+            if !self.pins.is_empty() {
+                out.push_str(&format!("pinned:   {} small changes to the code would be noticed\n", self.noticed()));
             }
         }
         out.push_str(&format!(

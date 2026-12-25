@@ -16,6 +16,17 @@ impl Severity {
     }
 }
 
+/// Replaces the bytes `start..end` of one source file with `text`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Edit {
+    pub file: u32,
+    pub start: usize,
+    pub end: usize,
+    pub text: String,
+    /// The edit only applies if this is what it replaces.
+    pub old: Option<String>,
+}
+
 /// AI-Agent & Human Dual Diagnostic:
 /// Carries an actionable error code, exact semantic block ID (`fn:foo`, `type:Bar`),
 /// source span, human explanation, and deterministic `fix_hint` for single-shot LLM repair.
@@ -27,6 +38,8 @@ pub struct Diagnostic {
     pub span: Span,
     pub block_id: Option<String>,
     pub fix_hint: Option<String>,
+    /// The repair itself, given only when there is a single sensible one.
+    pub edits: Vec<Edit>,
 }
 
 impl Diagnostic {
@@ -38,6 +51,7 @@ impl Diagnostic {
             span,
             block_id: None,
             fix_hint: None,
+            edits: Vec::new(),
         }
     }
 
@@ -58,9 +72,43 @@ impl Diagnostic {
         self
     }
 
+    pub fn with_edit(mut self, span: Span, text: impl Into<String>) -> Self {
+        self.edit(span, text);
+        self
+    }
+
+    /// The problem disappears when the source at `span` is replaced with `text`.
+    pub fn edit(&mut self, span: Span, text: impl Into<String>) -> &mut Self {
+        self.edits.push(Edit {
+            file: span.file,
+            start: span.start,
+            end: span.end,
+            text: text.into(),
+            old: None,
+        });
+        self
+    }
+
+    /// Replaces the word `old` at the very start of `span`.
+    pub fn edit_word(&mut self, span: Span, old: &str, text: impl Into<String>) -> &mut Self {
+        self.edit(Span { end: span.start + old.len(), ..span }, text);
+        if let Some(e) = self.edits.last_mut() {
+            e.old = Some(old.to_string());
+        }
+        self
+    }
+
+    pub fn insert_before(&mut self, span: Span, text: impl Into<String>) -> &mut Self {
+        self.edit(Span { end: span.start, ..span }, text)
+    }
+
+    pub fn insert_after(&mut self, span: Span, text: impl Into<String>) -> &mut Self {
+        self.edit(Span { start: span.end, ..span }, text)
+    }
+
     pub fn to_json(&self, sources: &SourceMap) -> Json {
         let snippet = line_snippet(sources.text(self.span.file), self.span.line).trim();
-        Json::obj(vec![
+        let mut entries = vec![
             ("severity", Json::str(self.severity.as_str())),
             ("code", Json::str(self.code)),
             ("file", Json::str(sources.path(self.span.file))),
@@ -74,7 +122,11 @@ impl Diagnostic {
             ),
             ("message", Json::str(self.message.clone())),
             ("fix_hint", Json::opt_str(self.fix_hint.as_deref())),
-        ])
+        ];
+        if crate::fix::is_fixable(self, sources.text(0)) {
+            entries.push(("auto_fix", Json::Bool(true)));
+        }
+        Json::obj(entries)
     }
 
     pub fn format_human(&self, sources: &SourceMap) -> String {

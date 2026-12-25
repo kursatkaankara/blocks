@@ -1,0 +1,25 @@
+some(3)
+some("a")
+#{"a": [1.5, 1.5], "b": [1.5]}
+#{1: ["x"], 2: ["x", "x"]}
+["r", "q", "p"]
+zero
+negative -4
+small
+number 9
+additive
+op *
+end
+end
+single 5
+left 2
+left 2
+left 2
+Tree.Node(Tree.Node(Tree.Leaf, 2, Tree.Node(Tree.Leaf, 2, Tree.Leaf)), 5, Tree.Node(Tree.Leaf, 8, Tree.Leaf))
+108
+zero
+few
+many 101
+some
+Account(name: "Bob", balance: 1, log: [1], span: Range(lo: 1, hi: 9))
+[Account(name: "Bob", balance: 1, log: [1], span: Range(lo: 4, hi: 9))]

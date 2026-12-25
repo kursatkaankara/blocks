@@ -103,3 +103,41 @@ end
     assert!(out.find("# first").unwrap() < out.find("let a").unwrap());
     assert_eq!(fmt(&out), out);
 }
+
+#[test]
+fn canonical_text_stays_as_it_is() {
+    let src = r#"type Range
+    intent "From lo to hi"
+    lo: Int
+    hi: Int
+    invariant lo <= hi  # never empty
+end
+
+fn move_all[T](inout from: List[T], to: List[T], limit: Int) -> List[T] uses io, rand
+    require limit > 0
+    require limit < 9 else "too many"
+    ensure len(result) >= 0
+
+    let _ = 1 |> max(b: 2)
+    move_all(from: inout from, to: to, limit: 1)
+end
+
+fn kind(x: Range? ! Str, n: Int) -> Int
+    match x
+        case ok(some(_)) if n > 0 and n < 5 => 1
+        case ok(none) | err("a" | "b") => 2
+        case ok(some(r)) =>
+            let w = r.hi - r.lo
+            w
+        case err(_) => -1
+    end
+end
+
+test "rule" for r: Range, xs: List[Int]
+    require r.lo > 0 and len(xs) > 1
+
+    assert r.hi > 0
+end
+"#;
+    assert_eq!(fmt(src), src);
+}

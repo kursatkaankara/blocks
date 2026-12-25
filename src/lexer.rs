@@ -259,6 +259,8 @@ struct Lexer<'a> {
     /// Line of the most recently produced token (0 = none): tells trailing comments apart.
     last_code_line: usize,
     in_interp: bool,
+    /// Open braces: `true` for `{` around a block, as in C, `false` for `#{`.
+    braces: Vec<bool>,
     comments: Vec<Comment>,
     errors: Vec<Diagnostic>,
 }
@@ -272,6 +274,7 @@ impl<'a> Lexer<'a> {
             pos: if src.starts_with('\u{feff}') { 3 } else { 0 },
             line: 1,
             col: 1,
+            braces: Vec::new(),
             file,
             last_code_line: 0,
             in_interp: false,
@@ -363,6 +366,10 @@ impl<'a> Lexer<'a> {
                     self.advance_char();
                     self.advance_char();
                     let span = self.span_from(start, line, col);
+                    if dashes && self.at_code_end() {
+                        self.push_step(span, "--", TokenKind::MinusEq, &mut tokens);
+                        continue;
+                    }
                     let (sym, hint) = if slashes {
                         ("//", "For integer division write `a / b` (`Int / Int` already truncates); for a trailing comment use `#`")
                     } else {
@@ -397,6 +404,24 @@ impl<'a> Lexer<'a> {
                 continue;
             }
 
+            // `'text'`, `f"{x}"`, and `` `${x}` `` from other languages
+            let foreign_quote = b == b'\'' || b == b'`' || (b == b'f' && self.peek_next() == Some(b'"'));
+            if foreign_quote {
+                if let Some((len, text)) = foreign_string(&self.src[start..]) {
+                    for _ in self.src[start..start + len].chars() {
+                        self.advance_char();
+                    }
+                    let span = self.span_from(start, line, col);
+                    self.errors.push(
+                        Diagnostic::error("E_LEX_QUOTES", "strings are written in double quotes", span)
+                            .with_hint(format!("Write `{text}`; `${{expr}}` inserts a value into any string"))
+                            .with_edit(span, text),
+                    );
+                    tokens.push(Token { kind: TokenKind::Str(String::new()), span });
+                    continue;
+                }
+            }
+
             // Numbers
             if b.is_ascii_digit() {
                 if let Some(tok) = self.lex_number(start, line, col) {
@@ -412,15 +437,38 @@ impl<'a> Lexer<'a> {
             }
 
             // Operators from other languages: one precise error instead of a confusing cascade
-            if let Some((sym, hint)) = self.foreign_operator() {
+            // `List<List<Int>>`: two closing brackets, which the parser reports.
+            let line_so_far = self.src[..start].rsplit('\n').next().unwrap_or("");
+            let in_type = ["List<", "Map<", "Vec<", "Array<", "Option<", "Optional<", "Dict<", "HashMap<"]
+                .iter()
+                .any(|t| line_so_far.contains(t));
+            if let Some((sym, hint)) = self.foreign_operator().filter(|(s, _)| *s != ">>" || !in_type) {
                 for _ in 0..sym.len() {
                     self.advance_char();
                 }
                 let span = self.span_from(start, line, col);
-                self.errors.push(
-                    Diagnostic::error("E_LEX_CHAR", format!("`{sym}` is not a Blocks operator"), span)
-                        .with_hint(hint),
-                );
+                if sym == "++" && self.at_code_end() {
+                    self.push_step(span, sym, TokenKind::PlusEq, &mut tokens);
+                    continue;
+                }
+                let mut d = Diagnostic::error("E_LEX_CHAR", format!("`{sym}` is not a Blocks operator"), span)
+                    .with_hint(hint);
+                let same = match sym {
+                    "===" => Some((TokenKind::EqEq, "==")),
+                    "!==" => Some((TokenKind::BangEq, "!=")),
+                    "&&" => Some((TokenKind::And, "and")),
+                    // `||` may also be a lambda without parameters.
+                    "||" if self.last_code_line == line => Some((TokenKind::Or, "or")),
+                    _ => None,
+                };
+                if let Some((kind, text)) = same {
+                    let spaced = |c: Option<&u8>| c.map_or(true, |c| c.is_ascii_whitespace());
+                    let before = if spaced(start.checked_sub(1).and_then(|i| self.bytes.get(i))) { "" } else { " " };
+                    let after = if spaced(self.bytes.get(self.pos)) { "" } else { " " };
+                    d.edit(span, format!("{before}{text}{after}"));
+                    tokens.push(Token { kind, span });
+                }
+                self.errors.push(d);
                 continue;
             }
 
@@ -431,6 +479,18 @@ impl<'a> Lexer<'a> {
                 b')' => TokenKind::RParen,
                 b'[' => TokenKind::LBracket,
                 b']' => TokenKind::RBracket,
+                b'}' if self.braces.pop() == Some(true) => {
+                    let span = self.span_from(start, line, col);
+                    let goes_on = ["else", "elif"].iter().any(|w| self.src[self.pos..].trim_start().starts_with(w));
+                    let mut d = Diagnostic::error("E_LEX_CHAR", "blocks end with `end`, not with `}`", span)
+                        .with_hint("Write `end`; before `else` and `elif` write nothing");
+                    d.edit(span, if goes_on { "" } else { "end" });
+                    self.errors.push(d);
+                    if goes_on {
+                        continue;
+                    }
+                    TokenKind::End
+                }
                 b'}' => TokenKind::RBrace,
                 b',' => TokenKind::Comma,
                 b':' => TokenKind::Colon,
@@ -445,6 +505,7 @@ impl<'a> Lexer<'a> {
                 }
                 b'#' if self.peek() == Some(b'{') => {
                     self.advance_char();
+                    self.braces.push(false);
                     TokenKind::HashLBrace
                 }
                 b'.' => {
@@ -558,6 +619,13 @@ impl<'a> Lexer<'a> {
                     if let Some(h) = hint {
                         diag = diag.with_hint(h);
                     }
+                    if bad == "{" && self.at_code_end() {
+                        self.braces.push(true);
+                        diag.edit(span, "");
+                    }
+                    if bad == ";" {
+                        diag.edit(span, if self.at_code_end() { "" } else { "\n" });
+                    }
                     self.errors.push(diag);
                     continue;
                 }
@@ -574,6 +642,24 @@ impl<'a> Lexer<'a> {
             span: self.span_from(self.pos, self.line, self.col),
         });
         tokens
+    }
+
+    /// Only blanks or a comment follow on this line.
+    fn at_code_end(&self) -> bool {
+        let rest = self.src[self.pos..].lines().next().unwrap_or("").trim_start();
+        rest.is_empty() || rest.starts_with([';', '#'])
+    }
+
+    /// `x++` and `x--` as statements: read on as if it were `x += 1`.
+    fn push_step(&mut self, span: Span, sym: &str, op: TokenKind, tokens: &mut Vec<Token>) {
+        let text = if sym == "++" { " += 1" } else { " -= 1" };
+        self.errors.push(
+            Diagnostic::error("E_LEX_CHAR", format!("`{sym}` is not a Blocks operator"), span)
+                .with_hint(format!("Write `x{text}`"))
+                .with_edit(span, text),
+        );
+        tokens.push(Token { kind: op, span });
+        tokens.push(Token { kind: TokenKind::Int(1), span });
     }
 
     fn foreign_operator(&self) -> Option<(&'static str, &'static str)> {
@@ -874,4 +960,51 @@ impl<'a> Lexer<'a> {
             span: self.span_from(start, line, col),
         }
     }
+}
+
+/// Reads a string literal of another language at the start of `src`. Returns its length and the
+/// same text as a Blocks literal, or `None` when the translation is not certain.
+fn foreign_string(src: &str) -> Option<(usize, String)> {
+    let is_f = src.starts_with('f');
+    let body = &src[usize::from(is_f)..];
+    let quote = body.chars().next()?;
+    let mut out = String::from("\"");
+    let mut chars = body.char_indices().skip(1).peekable();
+    while let Some((i, c)) = chars.next() {
+        match c {
+            '\n' => return None,
+            '\\' => {
+                let (_, e) = chars.next()?;
+                if e != quote || quote == '"' {
+                    out.push('\\');
+                }
+                out.push(e);
+            }
+            c if c == quote => {
+                out.push('"');
+                return Some((usize::from(is_f) + i + c.len_utf8(), out));
+            }
+            '"' => out.push_str("\\\""),
+            '$' if quote == '\'' => out.push_str("\\$"),
+            '{' | '}' if is_f && chars.peek().map_or(false, |(_, n)| *n == c) => {
+                chars.next();
+                out.push(c);
+            }
+            '{' if is_f => {
+                out.push_str("${");
+                loop {
+                    let (_, e) = chars.next()?;
+                    match e {
+                        '}' => break,
+                        // Format specifiers, conversions, and nested quotes need a decision.
+                        ':' | '!' | '=' | '\'' | '"' | '{' | '\n' => return None,
+                        _ => out.push(e),
+                    }
+                }
+                out.push('}');
+            }
+            _ => out.push(c),
+        }
+    }
+    None
 }

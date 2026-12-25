@@ -117,6 +117,10 @@ fn contracts(f: &FnDecl) -> (Vec<String>, Vec<String>) {
     (requires, ensures)
 }
 
+fn invariants(t: &TypeDecl) -> Vec<String> {
+    t.invariants.iter().map(|i| format_expr_flat(&i.cond)).collect()
+}
+
 fn variant_text(v: &VariantDecl) -> String {
     if v.fields.is_empty() {
         return v.name.clone();
@@ -154,6 +158,11 @@ pub fn map_human(m: &Module) -> String {
         body.push('\n');
         if let Some(intent) = intent {
             body.push_str(&format!("  intent: \"{intent}\"\n"));
+        }
+        if let Item::Type(t) = item {
+            for i in invariants(t) {
+                body.push_str(&format!("  invariant: {i}\n"));
+            }
         }
         if let Item::Fn(f) = item {
             let (requires, ensures) = contracts(f);
@@ -201,6 +210,9 @@ pub fn map_json(m: &Module) -> Json {
                 let field = |f: &FieldDecl| format!("{}: {}", f.name, f.ty.display());
                 entries.push(("intent", Json::opt_str(t.intent.as_deref())));
                 entries.push(("fields", Json::strs(t.fields.iter().map(field))));
+                if !t.invariants.is_empty() {
+                    entries.push(("invariants", Json::strs(invariants(t))));
+                }
             }
             Item::Enum(e) => {
                 entries.push(("intent", Json::opt_str(e.intent.as_deref())));
@@ -446,6 +458,7 @@ pub fn audit(m: &Module) -> AuditSummary {
                 }
             }
             Item::Test(_) => s.total_tests += 1,
+            Item::Type(t) => s.total_contracts += t.invariants.len(),
             _ => {}
         }
     }

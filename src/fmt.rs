@@ -57,6 +57,10 @@ pub fn format_item(item: &Item) -> String {
                 let line = format!("{}: {}", f.name, f.ty.display());
                 push_commented_line(&mut out, &line, &f.comments);
             }
+            for i in &t.invariants {
+                let line = format!("invariant {}", expr_at(&i.cond, P_PIPE, 1));
+                push_commented_line(&mut out, &line, &i.comments);
+            }
             push_comments(&mut out, &t.tail_comments, 1);
             out.push_str("end\n");
         }
@@ -89,59 +93,82 @@ pub fn format_item(item: &Item) -> String {
             out.push_str(&format_fn_signature(f));
             out.push('\n');
             push_intent(&mut out, &f.intent);
-            for r in &f.requires {
-                push_comments(&mut out, &r.comments, 1);
-                out.push_str(&format!("    require {}", expr_at(&r.cond, P_PIPE, 1)));
-                if let Some(err_e) = &r.else_err {
-                    out.push_str(&format!(" else {}", format_expr(err_e, 1)));
-                }
-                out.push('\n');
-            }
+            push_requires(&mut out, &f.requires);
             for e in &f.ensures {
                 push_comments(&mut out, &e.comments, 1);
                 out.push_str(&format!("    ensure {}\n", expr_at(&e.cond, P_PIPE, 1)));
             }
             let has_header = f.intent.is_some() || !f.requires.is_empty() || !f.ensures.is_empty();
-            // A comment trailing the last header line stays on that line.
-            let trailing = f
-                .body
-                .iter()
-                .take_while(|s| matches!(s, Stmt::Comment(c) if c.trailing))
-                .count();
-            format_stmts(&mut out, &f.body[..trailing], 1);
-            if has_header && f.body.len() > trailing {
-                out.push('\n');
-            }
-            format_stmts(&mut out, &f.body[trailing..], 1);
-            out.push_str("end\n");
+            push_body(&mut out, &f.body, has_header);
         }
         Item::Test(t) => {
             out.push_str(&format!("test {}", quote_str(&t.name)));
-            push_uses(&mut out, &t.capabilities);
+            if !t.params.is_empty() {
+                out.push_str(&format!(" for {}", params_text(&t.params)));
+            }
             out.push('\n');
-            format_stmts(&mut out, &t.body, 1);
-            out.push_str("end\n");
+            push_requires(&mut out, &t.requires);
+            push_body(&mut out, &t.body, !t.requires.is_empty());
         }
     }
     out
 }
 
-pub fn format_fn_signature(f: &FnDecl) -> String {
-    let params: Vec<String> = f
-        .params
+fn push_requires(out: &mut String, requires: &[RequireClause]) {
+    for r in requires {
+        push_comments(out, &r.comments, 1);
+        out.push_str(&format!("    require {}", expr_at(&r.cond, P_PIPE, 1)));
+        if let Some(err_e) = &r.else_err {
+            out.push_str(&format!(" else {}", format_expr(err_e, 1)));
+        }
+        out.push('\n');
+    }
+}
+
+/// The statements of a block and its `end`, set apart from the header lines if there are any.
+fn push_body(out: &mut String, body: &[Stmt], has_header: bool) {
+    // A comment trailing the last header line stays on that line.
+    let trailing = body
+        .iter()
+        .take_while(|s| matches!(s, Stmt::Comment(c) if c.trailing))
+        .count();
+    format_stmts(out, &body[..trailing], 1);
+    if has_header && body.len() > trailing {
+        out.push('\n');
+    }
+    format_stmts(out, &body[trailing..], 1);
+    out.push_str("end\n");
+}
+
+fn params_text(params: &[Param]) -> String {
+    let texts: Vec<String> = params
         .iter()
         .map(|p| {
             let inout = if p.is_inout { "inout " } else { "" };
             format!("{inout}{}: {}", p.name, p.ty.display())
         })
         .collect();
+    texts.join(", ")
+}
 
-    let mut sig = format!("fn {}({})", f.name, params.join(", "));
+pub fn format_fn_signature(f: &FnDecl) -> String {
+    let generics = match f.type_params.as_slice() {
+        [] => String::new(),
+        names => format!("[{}]", names.join(", ")),
+    };
+    let mut sig = format!("fn {}{generics}({})", f.name, params_text(&f.params));
     if f.ret_ty != TypeExpr::Unit {
         sig.push_str(&format!(" -> {}", f.ret_ty.display()));
     }
     push_uses(&mut sig, &f.capabilities);
     sig
+}
+
+/// What stands before the value of an argument: its name and `inout`.
+fn arg_prefix(a: &CallArg) -> String {
+    let name = a.name.as_ref().map_or(String::new(), |n| format!("{n}: "));
+    let inout = if a.is_inout { "inout " } else { "" };
+    name + inout
 }
 
 /// Whitespace- and comment-invariant 64-bit FNV-1a hash of a block.
@@ -431,8 +458,7 @@ fn render(expr: &Expr, indent: usize, wrap: bool) -> String {
             .map(|a| {
                 let sub = &sub;
                 move |ind: usize| {
-                    let inout = if a.is_inout { "inout " } else { "" };
-                    format!("{inout}{}", sub(&a.expr, ind))
+                    format!("{}{}", arg_prefix(a), sub(&a.expr, ind))
                 }
             })
             .collect();
@@ -565,7 +591,11 @@ fn render(expr: &Expr, indent: usize, wrap: bool) -> String {
             let mut out = format!("match {}\n", operand(scrutinee, P_PIPE, indent, false));
             let arm_pad = indent_str(indent + 1);
             for arm in arms {
-                out.push_str(&format!("{arm_pad}case {} =>", format_pattern(&arm.pattern)));
+                out.push_str(&format!("{arm_pad}case {}", format_pattern(&arm.pattern)));
+                if let Some(g) = &arm.guard {
+                    out.push_str(&format!(" if {}", expr_at(g, P_PIPE, indent + 1)));
+                }
+                out.push_str(" =>");
                 match arm.body.as_slice() {
                     [Stmt::Expr(e)] => {
                         out.push_str(&format!(" {}\n", format_expr(e, indent + 1)));
@@ -611,8 +641,7 @@ fn render(expr: &Expr, indent: usize, wrap: bool) -> String {
                     let args: Vec<String> = extra_args
                         .iter()
                         .map(|a| {
-                            let inout = if a.is_inout { "inout " } else { "" };
-                            format!("{inout}{}", operand(&a.expr, P_IF, stage_indent, false))
+                            format!("{}{}", arg_prefix(a), operand(&a.expr, P_IF, stage_indent, false))
                         })
                         .collect();
                     format!("{callee}({})", args.join(", "))
@@ -645,22 +674,28 @@ pub fn format_pattern(pat: &Pattern) -> String {
         Pattern::BoolLit(b, _) => b.to_string(),
         Pattern::StrLit(s, _) => quote_str(s),
         Pattern::NoneLit(_) => "none".to_string(),
-        Pattern::Some(b, _) => format!("some({b})"),
-        Pattern::Ok(b, _) => format!("ok({b})"),
-        Pattern::Err(b, _) => format!("err({b})"),
+        Pattern::Some(p, _) => format!("some({})", format_pattern(p)),
+        Pattern::Ok(p, _) => format!("ok({})", format_pattern(p)),
+        Pattern::Err(p, _) => format!("err({})", format_pattern(p)),
+        Pattern::Or(ps, _) => pattern_list(ps, " | "),
         Pattern::EnumVariant {
             enum_name,
             variant,
-            bindings,
+            args,
             ..
         } => {
-            if bindings.is_empty() {
+            if args.is_empty() {
                 format!("{enum_name}.{variant}")
             } else {
-                format!("{enum_name}.{variant}({})", bindings.join(", "))
+                format!("{enum_name}.{variant}({})", pattern_list(args, ", "))
             }
         }
     }
+}
+
+fn pattern_list(patterns: &[Pattern], sep: &str) -> String {
+    let texts: Vec<String> = patterns.iter().map(format_pattern).collect();
+    texts.join(sep)
 }
 
 fn escape_str_body(s: &str) -> String {

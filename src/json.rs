@@ -38,6 +38,38 @@ impl Json {
         out
     }
 
+    pub fn to_string_compact(&self) -> String {
+        let mut out = String::new();
+        self.write_inline(&mut out, usize::MAX);
+        out
+    }
+
+    pub fn parse(text: &str) -> Result<Json, String> {
+        let mut r = Reader { rest: text, depth: 0 };
+        let v = r.value()?;
+        r.skip_blanks();
+        if r.rest.is_empty() {
+            Ok(v)
+        } else {
+            Err("unexpected text after the JSON value".to_string())
+        }
+    }
+
+    /// The field `key` of an object.
+    pub fn get(&self, key: &str) -> Option<&Json> {
+        match self {
+            Json::Obj(fields) => fields.iter().find(|(k, _)| k == key).map(|(_, v)| v),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(&self) -> Option<&str> {
+        match self {
+            Json::Str(s) => Some(s),
+            _ => None,
+        }
+    }
+
     /// Width of the value on one line, or more than `limit` if it does not fit.
     fn width(&self, limit: usize) -> usize {
         let mut out = String::new();
@@ -159,4 +191,143 @@ pub fn write_escaped_str(out: &mut String, s: &str) {
         }
     }
     out.push('"');
+}
+
+struct Reader<'a> {
+    rest: &'a str,
+    depth: usize,
+}
+
+impl Reader<'_> {
+    fn skip_blanks(&mut self) {
+        self.rest = self.rest.trim_start_matches([' ', '\t', '\n', '\r']);
+    }
+
+    fn eat(&mut self, token: &str) -> bool {
+        self.skip_blanks();
+        match self.rest.strip_prefix(token) {
+            Some(rest) => {
+                self.rest = rest;
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn expect(&mut self, token: &str) -> Result<(), String> {
+        if self.eat(token) {
+            return Ok(());
+        }
+        let found: String = self.rest.chars().take(10).collect();
+        Err(format!("expected `{token}`, found `{found}`"))
+    }
+
+    fn value(&mut self) -> Result<Json, String> {
+        self.skip_blanks();
+        self.depth += 1;
+        if self.depth > 100 {
+            return Err("nested too deeply".to_string());
+        }
+        let v = match self.rest.chars().next() {
+            Some('"') => Json::Str(self.string()?),
+            Some('[') => {
+                self.expect("[")?;
+                let mut items = Vec::new();
+                while !self.eat("]") {
+                    if !items.is_empty() {
+                        self.expect(",")?;
+                    }
+                    items.push(self.value()?);
+                }
+                Json::Arr(items)
+            }
+            Some('{') => {
+                self.expect("{")?;
+                let mut fields = Vec::new();
+                while !self.eat("}") {
+                    if !fields.is_empty() {
+                        self.expect(",")?;
+                        self.skip_blanks();
+                    }
+                    let key = self.string()?;
+                    self.expect(":")?;
+                    fields.push((key, self.value()?));
+                }
+                Json::Obj(fields)
+            }
+            _ if self.eat("null") => Json::Null,
+            _ if self.eat("true") => Json::Bool(true),
+            _ if self.eat("false") => Json::Bool(false),
+            _ => self.number()?,
+        };
+        self.depth -= 1;
+        Ok(v)
+    }
+
+    fn number(&mut self) -> Result<Json, String> {
+        let is_part = |c: char| c.is_ascii_digit() || matches!(c, '-' | '+' | '.' | 'e' | 'E');
+        let len = self.rest.find(|c| !is_part(c)).unwrap_or(self.rest.len());
+        let (text, rest) = self.rest.split_at(len);
+        self.rest = rest;
+        match (text.parse::<i64>(), text.parse::<f64>()) {
+            (Ok(i), _) => Ok(Json::Int(i)),
+            (_, Ok(f)) => Ok(Json::Float(f)),
+            _ => Err(format!("`{text}` is not a number")),
+        }
+    }
+
+    fn string(&mut self) -> Result<String, String> {
+        self.expect("\"")?;
+        let mut out = String::new();
+        let mut chars = self.rest.chars();
+        loop {
+            match chars.next().ok_or("unterminated string")? {
+                '"' => break,
+                '\\' => match chars.next().ok_or("unterminated string")? {
+                    'n' => out.push('\n'),
+                    't' => out.push('\t'),
+                    'r' => out.push('\r'),
+                    'b' => out.push('\u{8}'),
+                    'f' => out.push('\u{c}'),
+                    'u' => {
+                        let unit = |chars: &mut std::str::Chars| {
+                            let hex = chars.as_str().get(..4).ok_or("bad `\\u` escape")?;
+                            *chars = chars.as_str()[4..].chars();
+                            u16::from_str_radix(hex, 16).map_err(|_| "bad `\\u` escape")
+                        };
+                        let mut units = vec![unit(&mut chars)?];
+                        if (0xd800..0xdc00).contains(&units[0]) && chars.as_str().starts_with("\\u") {
+                            chars = chars.as_str()[2..].chars();
+                            units.push(unit(&mut chars)?);
+                        }
+                        out.push_str(&String::from_utf16_lossy(&units));
+                    }
+                    c => out.push(c),
+                },
+                c => out.push(c),
+            }
+        }
+        self.rest = chars.as_str();
+        Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Json;
+
+    #[test]
+    fn what_is_written_can_be_read() {
+        let text = r#"{"a": [1, -2.5, true, null, "x\n\"\u00e9\ud83d\ude00"], "b": {}, "c": []}"#;
+        let v = Json::parse(text).unwrap();
+        assert_eq!(v.get("a").and_then(|a| match a {
+            Json::Arr(xs) => xs[4].as_str().map(str::to_string),
+            _ => None,
+        }), Some("x\n\"é😀".to_string()));
+        let again = Json::parse(&v.to_string_pretty()).unwrap();
+        assert_eq!(again.to_string_compact(), v.to_string_compact());
+        for bad in ["", "{", "[1,]", "{\"a\" 1}", "1 2", "\"abc", "\"\\u12\"", "tru"] {
+            assert!(Json::parse(bad).is_err(), "{bad}");
+        }
+    }
 }

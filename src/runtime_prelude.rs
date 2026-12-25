@@ -72,6 +72,9 @@ trait __Show {
     /// Top-level form (strings raw).
     fn show(&self, out: &mut String) { self.debug(out) }
 }
+/// What a type parameter of a generic function can do.
+trait __Val: Clone + PartialEq + __Show {}
+impl<T: Clone + PartialEq + __Show> __Val for T {}
 impl __Show for () { fn debug(&self, o: &mut String) { o.push_str("()") } }
 impl __Show for i64 { fn debug(&self, o: &mut String) { let _ = write!(o, "{self}"); } }
 impl __Show for f64 { fn debug(&self, o: &mut String) { let _ = write!(o, "{self:?}"); } }

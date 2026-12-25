@@ -3,8 +3,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use crate::ast::*;
 use crate::builtins::{self, Builtin};
 use crate::diag::Diagnostic;
-use crate::fmt::{format_expr_flat, format_fn_signature};
+use crate::fmt::{format_expr_flat, format_fn_signature, format_pattern};
 use crate::hints;
+use crate::patterns::Space;
 use crate::span::{Span, SpanKey};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -20,6 +21,8 @@ pub enum Ty {
     Result(Box<Ty>, Box<Ty>),
     Struct(String),
     Enum(String),
+    /// Type parameter of the enclosing function: some type the function knows nothing about.
+    Param(String),
     /// Inference variable; never survives a successful check.
     Var(usize),
     /// Error recovery: compatible with everything, so one mistake yields one diagnostic.
@@ -61,12 +64,12 @@ impl Ty {
                 paren(o, matches!(**o, Ty::Result(_, _))),
                 paren(e, matches!(**e, Ty::Result(_, _) | Ty::Option(_)))
             ),
-            Ty::Struct(s) | Ty::Enum(s) => s.clone(),
+            Ty::Struct(s) | Ty::Enum(s) | Ty::Param(s) => s.clone(),
             Ty::Var(_) | Ty::Unknown => "_".to_string(),
         }
     }
 
-    fn any(&self, pred: &dyn Fn(&Ty) -> bool) -> bool {
+    fn any(&self, pred: &mut dyn FnMut(&Ty) -> bool) -> bool {
         pred(self)
             || match self {
                 Ty::List(t) | Ty::Option(t) => t.any(pred),
@@ -75,12 +78,45 @@ impl Ty {
             }
     }
 
+    /// The type a generic function is tried out with.
+    pub fn with_int_params(&self) -> Ty {
+        let mut names = BTreeSet::new();
+        self.collect_params(&mut names);
+        self.substitute(&names.into_iter().map(|n| (n, Ty::Int)).collect())
+    }
+
+    fn collect_params(&self, out: &mut BTreeSet<String>) {
+        match self {
+            Ty::Param(n) => {
+                out.insert(n.clone());
+            }
+            Ty::List(t) | Ty::Option(t) => t.collect_params(out),
+            Ty::Map(k, v) | Ty::Result(k, v) => {
+                k.collect_params(out);
+                v.collect_params(out);
+            }
+            _ => {}
+        }
+    }
+
+    /// Replaces type parameters.
+    fn substitute(&self, vars: &HashMap<String, Ty>) -> Ty {
+        match self {
+            Ty::Param(n) => vars.get(n).cloned().unwrap_or_else(|| self.clone()),
+            Ty::List(t) => Ty::list(t.substitute(vars)),
+            Ty::Option(t) => Ty::option(t.substitute(vars)),
+            Ty::Map(k, v) => Ty::Map(Box::new(k.substitute(vars)), Box::new(v.substitute(vars))),
+            Ty::Result(o, e) => Ty::result(o.substitute(vars), e.substitute(vars)),
+            _ => self.clone(),
+        }
+    }
+
     fn has_var(&self) -> bool {
-        self.any(&|t| matches!(t, Ty::Var(_)))
+        self.any(&mut |t| matches!(t, Ty::Var(_)))
     }
 
     fn has_unknown(&self) -> bool {
-        self.any(&|t| matches!(t, Ty::Unknown))
+        self.any(&mut |t| matches!(t, Ty::Unknown))
     }
 }
 
@@ -88,6 +124,7 @@ impl Ty {
 pub struct StructSig {
     pub name: String,
     pub fields: Vec<(String, Ty)>,
+    pub has_invariant: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -99,6 +136,9 @@ pub struct EnumSig {
 #[derive(Debug, Clone)]
 pub struct FnSig {
     pub name: String,
+    pub type_params: Vec<String>,
+    /// Type parameters used as map keys, which only `Str`, `Int`, and `Bool` can stand for.
+    pub key_params: BTreeSet<String>,
     pub params: Vec<(String, Ty, bool)>, // (name, ty, is_inout)
     pub ret: Ty,
     pub capabilities: BTreeSet<Capability>,
@@ -123,6 +163,27 @@ impl CheckedProgram {
         self.span_types.get(&span.key())
     }
 
+    /// The type written as `te` in a checked program (outside of generic functions).
+    pub fn resolve(&self, te: &TypeExpr) -> Ty {
+        match te {
+            TypeExpr::Unit => Ty::Unit,
+            TypeExpr::List(a) => Ty::list(self.resolve(a)),
+            TypeExpr::Option(a) => Ty::option(self.resolve(a)),
+            TypeExpr::Map(k, v) => Ty::Map(Box::new(self.resolve(k)), Box::new(self.resolve(v))),
+            TypeExpr::Result(o, e) => Ty::result(self.resolve(o), self.resolve(e)),
+            TypeExpr::Named(n) => match n.as_str() {
+                "Int" => Ty::Int,
+                "Float" => Ty::Float,
+                "Bool" => Ty::Bool,
+                "Str" => Ty::Str,
+                "Unit" => Ty::Unit,
+                n if self.structs.contains_key(n) => Ty::Struct(n.to_string()),
+                n if self.enums.contains_key(n) => Ty::Enum(n.to_string()),
+                _ => Ty::Unknown,
+            },
+        }
+    }
+
     /// Every block reachable from `id` through calls and type references (excluding `id` itself
     /// unless it is recursive).
     pub fn transitive_deps(&self, id: &str) -> BTreeSet<String> {
@@ -140,7 +201,10 @@ impl CheckedProgram {
 }
 
 pub fn check_program(prog: &Program) -> Result<CheckedProgram, Vec<Diagnostic>> {
-    let mut checker = Checker::default();
+    let mut checker = Checker {
+        type_refs: prog.type_refs.clone(),
+        ..Checker::default()
+    };
     checker.register_declarations(prog);
     checker.check_type_sizes(prog);
     for item in &prog.items {
@@ -164,6 +228,19 @@ pub fn check_program(prog: &Program) -> Result<CheckedProgram, Vec<Diagnostic>> 
         errors.sort_by_key(|d| d.span.key());
         errors.dedup_by(|a, b| a.code == b.code && a.span == b.span && a.message == b.message);
         Err(errors)
+    }
+}
+
+/// `Some(Some(n))` is the literal `n`, `Some(None)` another operand that is no calculation.
+fn to_float_edit(d: &mut Diagnostic, span: Span, atom: Option<Option<i64>>) {
+    match atom {
+        Some(Some(n)) => {
+            d.edit(span, format!("{n}.0"));
+        }
+        Some(None) => {
+            d.insert_before(span, "to_float(").insert_after(span, ")");
+        }
+        None => {}
     }
 }
 
@@ -302,6 +379,9 @@ struct Checker {
     /// Scope index where the innermost pipeline lambda starts.
     lambda_base: Option<usize>,
     in_ensure: bool,
+    /// Type parameters in scope, and those of them that may be map keys.
+    type_params: Vec<String>,
+    key_params: BTreeSet<String>,
     scopes: Vec<HashMap<String, VarInfo>>,
     subst: Vec<Option<Ty>>,
     item_types: Vec<(Span, Ty)>,
@@ -310,6 +390,11 @@ struct Checker {
     /// Constraints that can only be judged once inference has finished.
     key_sites: Vec<(Ty, Span)>,
     show_sites: Vec<(Ty, Span)>,
+    /// Types chosen for the type parameters of generic calls, with their names.
+    type_arg_sites: Vec<(Ty, Span, String)>,
+    /// Operands that a conversion can be wrapped around, with the value of integer literals.
+    atoms: HashMap<SpanKey, Option<i64>>,
+    type_refs: Vec<(String, Span)>,
 }
 
 impl Checker {
@@ -324,14 +409,20 @@ impl Checker {
         self.errors.last_mut().unwrap()
     }
 
+    fn last_error(&mut self) -> Option<&mut Diagnostic> {
+        self.errors.last_mut()
+    }
+
     fn err_hint(
         &mut self,
         code: &'static str,
         msg: impl Into<String>,
         span: Span,
         hint: impl Into<String>,
-    ) {
-        self.err(code, msg, span).fix_hint = Some(hint.into());
+    ) -> &mut Diagnostic {
+        let d = self.err(code, msg, span);
+        d.fix_hint = Some(hint.into());
+        d
     }
 
     fn warn(
@@ -384,7 +475,7 @@ impl Checker {
             (Ty::Unknown, _) | (_, Ty::Unknown) => true,
             (Ty::Var(x), Ty::Var(y)) if x == y => true,
             (Ty::Var(v), t) | (t, Ty::Var(v)) => {
-                if t.any(&|x| x == &Ty::Var(*v)) {
+                if t.any(&mut |x| x == &Ty::Var(*v)) {
                     return false; // infinite type such as `xs = [xs]`
                 }
                 self.subst[*v] = Some(t.clone());
@@ -435,7 +526,8 @@ impl Checker {
             (Some(c), Some(ctx)) => Some(format!("{c}. {ctx}")),
             (c, ctx) => c.or(ctx),
         };
-        self.err(
+        let atom = self.atoms.get(&span.key()).copied();
+        let d = self.err(
             "E_TYPE_MISMATCH",
             format!(
                 "type mismatch: expected `{}`, found `{}`",
@@ -443,8 +535,19 @@ impl Checker {
                 f.display()
             ),
             span,
-        )
-        .fix_hint = hint;
+        );
+        d.fix_hint = hint;
+        match (&e, &f) {
+            // Not for `a / b`: there the conversion belongs inside.
+            (Ty::Float, Ty::Int) => to_float_edit(d, span, atom),
+            (Ty::Option(inner), t) if **inner == *t => {
+                d.insert_before(span, "some (").insert_after(span, ")");
+            }
+            (Ty::Result(o, r), t) if **o == *t && o != r => {
+                d.insert_before(span, "ok (").insert_after(span, ")");
+            }
+            _ => {}
+        }
         e
     }
 
@@ -468,6 +571,7 @@ impl Checker {
                 "Bool" => Ty::Bool,
                 "Str" => Ty::Str,
                 "Unit" => Ty::Unit,
+                other if self.type_params.iter().any(|p| p == other) => Ty::Param(other.to_string()),
                 other if self.structs.contains_key(other) => {
                     self.record_dep(format!("type:{other}"));
                     Ty::Struct(other.to_string())
@@ -482,7 +586,18 @@ impl Checker {
                         .unwrap_or_else(|| {
                             "Built-in types are `Int`, `Float`, `Bool`, `Str`, `Unit`, `List[T]`, `Map[K, V]`, `T?`, and `T ! E`; declare others with `type` or `enum`".to_string()
                         });
-                    self.err_hint("E_UNKNOWN_TYPE", format!("unknown type `{other}`"), span, hint);
+                    let places: Vec<Span> = self
+                        .type_refs
+                        .iter()
+                        .filter(|(n, at)| n == other && at.file == span.file && span.start <= at.start && at.end <= span.end)
+                        .map(|(_, at)| *at)
+                        .collect();
+                    let d = self.err_hint("E_UNKNOWN_TYPE", format!("unknown type `{other}`"), span, hint);
+                    if let Some(new) = hints::renamed_type(other) {
+                        for at in places {
+                            d.edit(at, new);
+                        }
+                    }
                     Ty::Unknown
                 }
             },
@@ -502,6 +617,18 @@ impl Checker {
     }
 
     fn check_key_type(&mut self, k: &Ty, span: Span) -> bool {
+        if let Ty::Param(p) = k {
+            if !self.key_params.contains(p) {
+                self.err_hint(
+                    "E_MAP_KEY_TYPE",
+                    format!("not every type can be a map key, so `{p}` cannot be one here"),
+                    span,
+                    format!("A type parameter can be a key only if the function's header says so, e.g. `m: Map[{p}, Int]`; otherwise take `List[Str]` keys as a parameter"),
+                );
+                return false;
+            }
+            return true;
+        }
         let ok = matches!(k, Ty::Str | Ty::Int | Ty::Bool | Ty::Unknown | Ty::Var(_));
         if !ok {
             self.err_hint(
@@ -567,11 +694,13 @@ impl Checker {
                 continue;
             }
             names.insert(name.to_string(), kind);
+            self.check_name_case(item);
             match item {
                 Item::Type(t) => {
                     let sig = StructSig {
                         name: t.name.clone(),
                         fields: Vec::new(),
+                        has_invariant: !t.invariants.is_empty(),
                     };
                     self.structs.insert(t.name.clone(), sig);
                 }
@@ -627,6 +756,8 @@ impl Checker {
                     self.consts.entry(c.name.clone()).or_insert(cty);
                 }
                 Item::Fn(f) => {
+                    self.type_params = f.type_params.clone();
+                    self.key_params = f.type_params.iter().cloned().collect();
                     let mut params: Vec<(String, Ty, bool)> = Vec::new();
                     for p in &f.params {
                         if p.name != "_" && params.iter().any(|(n, _, _)| n == &p.name) {
@@ -640,10 +771,21 @@ impl Checker {
                         params.push((p.name.clone(), pty, p.is_inout));
                     }
                     let ret = self.resolve_type(&f.ret_ty, f.span);
+                    let mut key_params = BTreeSet::new();
+                    for t in params.iter().map(|(_, t, _)| t).chain([&ret]) {
+                        t.any(&mut |t| {
+                            if let Ty::Map(k, _) = t {
+                                k.collect_params(&mut key_params);
+                            }
+                            false
+                        });
+                    }
+                    self.check_type_params(f, &params);
+                    self.type_params.clear();
                     if f.name == "main" {
                         let ret_ok = matches!(&ret, Ty::Unit | Ty::Unknown)
                             || matches!(&ret, Ty::Result(ok, _) if **ok == Ty::Unit);
-                        if !params.is_empty() || !ret_ok {
+                        if !params.is_empty() || !ret_ok || !f.type_params.is_empty() {
                             self.err_hint(
                                 "E_MAIN_SIGNATURE",
                                 "`main` takes no parameters and returns `Unit` or `Unit ! E`",
@@ -654,6 +796,8 @@ impl Checker {
                     }
                     self.fns.entry(f.name.clone()).or_insert(FnSig {
                         name: f.name.clone(),
+                        type_params: f.type_params.clone(),
+                        key_params,
                         params,
                         ret,
                         capabilities: f.capabilities.iter().copied().collect(),
@@ -664,6 +808,56 @@ impl Checker {
             }
         }
         self.block_id.clear();
+    }
+
+    /// `T(x: 1)` builds a record and `f(x: 1)` calls a function, so the first letter must tell
+    /// them apart.
+    fn check_name_case(&mut self, item: &Item) {
+        let name = item.name();
+        let upper = name.starts_with(|c: char| c.is_ascii_uppercase());
+        let (wants_upper, what) = match item {
+            Item::Type(_) | Item::Enum(_) => (true, "type"),
+            Item::Fn(_) => (false, "function"),
+            Item::Const(_) | Item::Test(_) => return,
+        };
+        if upper != wants_upper {
+            let (first, rest) = name.split_at(1);
+            let (case, first) = if wants_upper {
+                ("an upper-case", first.to_uppercase())
+            } else {
+                ("a lower-case", first.to_lowercase())
+            };
+            let hint = match rest.trim_start_matches('_') {
+                "" => "Pick a descriptive name".to_string(),
+                rest if first == "_" => format!("Rename it, e.g. `{rest}`"),
+                _ => format!("Rename it to `{first}{rest}`"),
+            };
+            if !name.starts_with('_') || wants_upper {
+                self.err_hint("E_NAME_CASE", format!("{what} `{name}` must start with {case} letter"), item.span(), hint);
+            }
+        }
+    }
+
+    fn check_type_params(&mut self, f: &FnDecl, params: &[(String, Ty, bool)]) {
+        let mut used = BTreeSet::new();
+        params.iter().for_each(|(_, t, _)| t.collect_params(&mut used));
+        for p in &f.type_params {
+            if self.type_names().contains(p) {
+                self.err_hint(
+                    "E_TYPE_PARAM",
+                    format!("type parameter `{p}` has the name of an existing type"),
+                    f.span,
+                    "Use a short name of its own, such as `T`",
+                );
+            } else if !used.contains(p) {
+                self.err_hint(
+                    "E_TYPE_PARAM",
+                    format!("type parameter `{p}` does not appear in any parameter of `{}`", f.name),
+                    f.span,
+                    format!("Calls find `{p}` from their arguments: use it in a parameter type or remove it"),
+                );
+            }
+        }
     }
 
     fn resolve_fields(&mut self, fields: &[FieldDecl], what: &str) -> Vec<(String, Ty)> {
@@ -766,12 +960,15 @@ impl Checker {
         self.loop_depth = 0;
         self.lambda_base = None;
         self.in_ensure = false;
+        self.type_params.clear();
+        self.key_params.clear();
         self.scopes = vec![HashMap::new()];
         self.subst.clear();
         self.item_types.clear();
         self.let_sites.clear();
         self.key_sites.clear();
         self.show_sites.clear();
+        self.type_arg_sites.clear();
         let errors_before = self.errors.len();
 
         match item {
@@ -783,20 +980,47 @@ impl Checker {
             }
             Item::Fn(f) => self.check_fn(f),
             Item::Test(t) => {
+                // Tests run in a simulated world, so every effect is harmless.
+                self.declared_caps = Capability::ALL.iter().copied().collect();
+                for p in &t.params {
+                    let ty = self.resolve_type(&p.ty, p.span);
+                    self.define_var(&p.name, ty, false, VarKind::Param, p.span);
+                }
+                self.ret = RetCtx::Contract;
+                for r in &t.requires {
+                    self.check_contract(&r.cond);
+                }
                 self.ret = RetCtx::Test;
-                self.declared_caps = [Capability::Io, Capability::Time, Capability::Rand]
-                    .into_iter()
-                    .chain(t.capabilities.iter().copied())
-                    .collect();
+                self.push_scope();
                 self.check_stmts(&t.body);
-                self.warn_unused_caps(&t.capabilities, t.span);
+                self.pop_scope();
+            }
+            Item::Type(t) if !t.invariants.is_empty() => {
+                self.ret = RetCtx::Contract;
+                let fields = self.structs.get(&t.name).map(|s| s.fields.clone()).unwrap_or_default();
+                for (name, ty) in fields {
+                    // Not `define_var`: a field may share its name with a constant.
+                    let info = VarInfo {
+                        ty,
+                        is_mut: false,
+                        kind: VarKind::Binding,
+                        span: Span::default(),
+                        read: true,
+                        mutated: false,
+                    };
+                    self.scopes[0].insert(name, info);
+                }
+                for i in &t.invariants {
+                    self.check_contract(&i.cond);
+                }
             }
             Item::Type(_) | Item::Enum(_) => {}
         }
         while !self.scopes.is_empty() {
             self.pop_scope();
         }
-        self.finish_inference(self.errors.len() > errors_before);
+        let in_signature = self.errors.iter().any(|e| e.block_id.as_ref() == Some(&self.block_id));
+        self.finish_inference(in_signature || self.errors.len() > errors_before);
         self.block_id.clear();
     }
 
@@ -836,6 +1060,17 @@ impl Checker {
                 );
             }
         }
+        for (t, span, what) in std::mem::take(&mut self.type_arg_sites) {
+            if self.zonk(&t).has_var() && !reported {
+                reported = true;
+                self.err_hint(
+                    "E_TYPE_ANNOTATION_NEEDED",
+                    format!("cannot tell which type {what} stands for in this call"),
+                    span,
+                    "Bind the argument first with an explicit type: `let items: List[Int] = []`",
+                );
+            }
+        }
         for (span, t) in std::mem::take(&mut self.item_types) {
             let t = self.zonk(&t);
             if t.has_var() && !reported {
@@ -858,6 +1093,8 @@ impl Checker {
         if sig.signature != format_fn_signature(f) {
             return; // duplicate definition, already reported
         }
+        self.type_params = sig.type_params.clone();
+        self.key_params = sig.key_params.clone();
         self.declared_caps = sig.capabilities.clone();
         for ((pname, pty, is_inout), p) in sig.params.iter().zip(&f.params) {
             let kind = if *is_inout { VarKind::InoutParam } else { VarKind::Param };
@@ -866,8 +1103,7 @@ impl Checker {
 
         self.ret = RetCtx::Contract;
         for req in &f.requires {
-            let cty = self.check_expr(&req.cond, Some(&Ty::Bool));
-            self.expect(&Ty::Bool, &cty, req.cond.span);
+            self.check_contract(&req.cond);
             if let Some(err_e) = &req.else_err {
                 let (want, ctx) = match &sig.ret {
                     Ty::Result(_, err_ty) => ((**err_ty).clone(), "`require ... else <value>` returns `err <value>` from this function"),
@@ -887,8 +1123,7 @@ impl Checker {
             self.define_var("result", result_ty, false, VarKind::Binding, Span::default());
             self.in_ensure = true;
             for ens in &f.ensures {
-                let ety = self.check_expr(&ens.cond, Some(&Ty::Bool));
-                self.expect(&Ty::Bool, &ety, ens.cond.span);
+                self.check_contract(&ens.cond);
             }
             self.in_ensure = false;
             self.pop_scope();
@@ -905,6 +1140,11 @@ impl Checker {
         }
         self.pop_scope();
         self.warn_unused_caps(&f.capabilities, f.span);
+    }
+
+    fn check_contract(&mut self, cond: &Expr) {
+        let t = self.check_expr(cond, Some(&Ty::Bool));
+        self.expect(&Ty::Bool, &t, cond.span);
     }
 
     fn warn_unused_caps(&mut self, declared: &[Capability], span: Span) {
@@ -1030,11 +1270,13 @@ impl Checker {
     }
 
     fn undefined_var(&mut self, name: &str, span: Span) {
-        let variant_of = self
-            .enums
-            .values()
-            .find(|e| e.variants.iter().any(|(v, _)| v == name))
-            .map(|e| e.name.clone());
+        let variant_of = self.enum_with(name);
+        let rename = match &variant_of {
+            Some((en, true)) => Some(format!("{en}.{name}")),
+            Some(_) => None,
+            None => hints::renamed_var(name).map(str::to_string),
+        };
+        let variant_of = variant_of.map(|(en, _)| en);
         let hint = if name == "_" {
             Some("`_` discards a value and cannot be read".to_string())
         } else if let Some(en) = variant_of {
@@ -1047,8 +1289,18 @@ impl Checker {
             let names = self.visible_names();
             hints::unknown_var(name, names.iter().map(String::as_str))
         };
-        self.err("E_UNDEFINED_VAR", format!("undefined variable `{name}`"), span)
-            .fix_hint = hint;
+        let d = self.err("E_UNDEFINED_VAR", format!("undefined variable `{name}`"), span);
+        d.fix_hint = hint;
+        if let Some(new) = rename {
+            d.edit_word(span, name, new);
+        }
+    }
+
+    /// An enum with this variant, and whether it is the only one.
+    fn enum_with(&self, variant: &str) -> Option<(String, bool)> {
+        let mut all = self.enums.values().filter(|e| e.variants.iter().any(|(v, _)| v == variant));
+        let first = all.next()?.name.clone();
+        Some((first, all.next().is_none()))
     }
 
     /// Checks that the variable under `place` may be modified here, and marks it as modified.
@@ -1075,7 +1327,7 @@ impl Checker {
             return;
         };
         v.mutated = true;
-        let (is_mut, kind) = (v.is_mut, v.kind);
+        let (is_mut, kind, declared) = (v.is_mut, v.kind, v.span);
         if !is_mut {
             v.mutated = false;
             let hint = match kind {
@@ -1086,7 +1338,10 @@ impl Checker {
                 _ => format!("Declare it as mutable: `mut {name} = ...`"),
             };
             let code = if how == "assign to" { "E_IMMUTABLE_ASSIGN" } else { "E_IMMUTABLE_INOUT" };
-            self.err_hint(code, format!("cannot {how} immutable binding `{name}`"), span, hint);
+            let d = self.err_hint(code, format!("cannot {how} immutable binding `{name}`"), span, hint);
+            if kind == VarKind::Local {
+                d.edit_word(declared, "let", "mut");
+            }
         } else if lambda_base.map_or(false, |base| depth < base) {
             self.err_hint(
                 "E_LAMBDA_MUTATION",
@@ -1117,17 +1372,11 @@ impl Checker {
             );
         } else if !self.declared_caps.contains(&cap) {
             let id = self.block_id.clone();
-            let hint = match id.strip_prefix("fn:") {
-                Some(name) => format!(
-                    "Add `uses {}` to the header of `fn {name}`, or keep `{name}` pure and move this call to its caller",
-                    cap.as_str()
-                ),
-                None => format!(
-                    "Declare it on the test: `{} uses {}`",
-                    id.replacen("test:", "test \"", 1) + "\"",
-                    cap.as_str()
-                ),
-            };
+            let name = id.trim_start_matches("fn:");
+            let hint = format!(
+                "Add `uses {}` to the header of `fn {name}`, or keep `{name}` pure and move this call to its caller",
+                cap.as_str()
+            );
             self.err_hint(
                 "E_CAPABILITY_MISSING",
                 format!(
@@ -1663,6 +1912,19 @@ impl Checker {
         let ty = self.infer_expr(expr, expected.as_ref());
         let ty = self.zonk(&ty);
         self.item_types.push((expr.span, ty.clone()));
+        let literal = |e: &Expr| match e.kind {
+            ExprKind::IntLit(n) => Some(n),
+            _ => None,
+        };
+        let atom = match &expr.kind {
+            ExprKind::IntLit(n) => Some(Some(*n)),
+            ExprKind::Unary { op: UnaryOp::Neg, expr } => literal(expr).and_then(i64::checked_neg).map(Some),
+            ExprKind::Ident(_) | ExprKind::Field { .. } | ExprKind::Index { .. } | ExprKind::Call { .. } => Some(None),
+            _ => None,
+        };
+        if let Some(a) = atom {
+            self.atoms.insert(expr.span.key(), a);
+        }
         ty
     }
 
@@ -1819,12 +2081,14 @@ impl Checker {
                         }
                     }
                     Ty::Unknown => {}
-                    other => self.err_hint(
-                        "E_WITH_NON_STRUCT",
-                        format!("`with (...)` updates a record, found `{}`", other.display()),
-                        expr.span,
-                        "Unwrap or bind the record first",
-                    ),
+                    other => {
+                        self.err_hint(
+                            "E_WITH_NON_STRUCT",
+                            format!("`with (...)` updates a record, found `{}`", other.display()),
+                            expr.span,
+                            "Unwrap or bind the record first",
+                        );
+                    }
                 }
                 let mut operands: Vec<&Expr> = vec![base];
                 operands.extend(updates.iter().map(|(_, e)| e));
@@ -1897,6 +2161,7 @@ impl Checker {
         let hint = match (op, t) {
             (BinOp::Add, Ty::List(_)) => "Join lists with `concat(a, b)`, or append one element with `push(inout list, value)`",
             (_, Ty::Option(_) | Ty::Result(_, _)) => "Unwrap both operands first with `?`, `match`, or `unwrap_or`",
+            (_, Ty::Param(_)) => PARAM_HINT,
             (BinOp::Mul, Ty::Str) => "Repeat text with `join(repeat(text, n), \"\")`",
             _ => "Arithmetic works on `Int` and `Float`; `+` also joins `Str`",
         };
@@ -1922,7 +2187,8 @@ impl Checker {
             // One error about the pair; blaming a single side would suggest contradictory fixes.
             let (l, r) = (self.zonk(&lt), self.zonk(&rt));
             let hint = operand_hint(op, (lhs, &l), (rhs, &r));
-            self.err_hint(
+            let (la, ra) = (self.atoms.get(&lhs.span.key()).copied(), self.atoms.get(&rhs.span.key()).copied());
+            let d = self.err_hint(
                 "E_BIN_OP",
                 format!(
                     "`{}` needs two operands of the same type, found `{}` and `{}`",
@@ -1933,6 +2199,25 @@ impl Checker {
                 span,
                 hint,
             );
+            let plain = |t: &Ty| matches!(t, Ty::Int | Ty::Float | Ty::Bool);
+            let equality = matches!(op, BinOp::Eq | BinOp::Ne);
+            match (&l, &r) {
+                (Ty::Int, Ty::Float) => to_float_edit(d, lhs.span, la),
+                (Ty::Float, Ty::Int) => to_float_edit(d, rhs.span, ra),
+                (Ty::Str, t) if op == BinOp::Add && plain(t) => {
+                    d.insert_before(rhs.span, "to_str(").insert_after(rhs.span, ")");
+                }
+                (t, Ty::Str) if op == BinOp::Add && plain(t) => {
+                    d.insert_before(lhs.span, "to_str(").insert_after(lhs.span, ")");
+                }
+                (Ty::Option(a), b) if equality && **a == *b => {
+                    d.insert_before(rhs.span, "some (").insert_after(rhs.span, ")");
+                }
+                (Ty::Result(a, _), b) if equality && **a == *b => {
+                    d.insert_before(rhs.span, "ok (").insert_after(rhs.span, ")");
+                }
+                _ => {}
+            }
             return match op {
                 BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod => Ty::Unknown,
                 _ => Ty::Bool,
@@ -1950,12 +2235,17 @@ impl Checker {
                     Ty::Var(_) => {
                         self.need_annotation(span);
                     }
-                    other => self.err_hint(
-                        "E_CMP_OP",
-                        format!("`{}` cannot order `{}`", op.as_str(), other.display()),
-                        span,
-                        "Only `Int`, `Float`, and `Str` are ordered; compare a field instead",
-                    ),
+                    other => {
+                        self.err_hint(
+                            "E_CMP_OP",
+                            format!("`{}` cannot order `{}`", op.as_str(), other.display()),
+                            span,
+                            match other {
+                                Ty::Param(_) => PARAM_HINT,
+                                _ => "Only `Int`, `Float`, and `Str` are ordered; compare a field instead",
+                            },
+                        );
+                    }
                 }
                 Ty::Bool
             }
@@ -1981,9 +2271,9 @@ impl Checker {
         };
         let ret = match &self.ret {
             RetCtx::Fn(t) => t.clone(),
+            RetCtx::Test => return value, // the test fails
             ctx => {
                 let (place, hint) = match ctx {
-                    RetCtx::Test => ("a `test`", "Compare the whole value, e.g. `assert_eq(parse_int(\"1\"), ok 1)`, or use `match`"),
                     RetCtx::Const => ("a constant", "Use `unwrap_or(value, fallback)`"),
                     _ => ("a contract", "Use `is_ok(...)`, `is_some(...)`, or `unwrap_or(value, fallback)`"),
                 };
@@ -2018,12 +2308,14 @@ impl Checker {
                     hint,
                 );
             }
-            (None, other) => self.err_hint(
-                "E_TRY_INCOMPATIBLE",
-                format!("`?` on an optional would return `none` from a function that returns `{}`", other.display()),
-                span,
-                "Use `unwrap_or(value, fallback)` or `match value case some(x) => ... case none => ... end`",
-            ),
+            (None, other) => {
+                self.err_hint(
+                    "E_TRY_INCOMPATIBLE",
+                    format!("`?` on an optional would return `none` from a function that returns `{}`", other.display()),
+                    span,
+                    "Use `unwrap_or(value, fallback)` or `match value case some(x) => ... case none => ... end`",
+                );
+            }
         }
         value
     }
@@ -2031,12 +2323,14 @@ impl Checker {
     fn check_unit_variant(&mut self, esig: &EnumSig, variant: &str, span: Span) -> Ty {
         self.record_dep(format!("enum:{}", esig.name));
         match esig.variants.iter().find(|(n, _)| n == variant) {
-            Some((_, fields)) if !fields.is_empty() => self.err_hint(
-                "E_ENUM_ARGS_MISSING",
-                format!("variant `{}.{variant}` carries {} value(s)", esig.name, fields.len()),
-                span,
-                format!("Write `{}`", variant_form(&esig.name, variant, fields)),
-            ),
+            Some((_, fields)) if !fields.is_empty() => {
+                self.err_hint(
+                    "E_ENUM_ARGS_MISSING",
+                    format!("variant `{}.{variant}` carries {} value(s)", esig.name, fields.len()),
+                    span,
+                    format!("Write `{}`", variant_form(&esig.name, variant, fields)),
+                );
+            }
             Some(_) => {}
             None => self.unknown_variant(esig, variant, span),
         }
@@ -2160,20 +2454,9 @@ impl Checker {
             for (_, e) in fields {
                 self.check_expr(e, None);
             }
-            let user_fn = self.fns.get(type_name).map(|f| f.signature.clone());
-            let sig = user_fn.or_else(|| builtins::lookup(type_name).first().map(|b| b.signature()));
-            if let Some(sig) = sig {
-                self.err_hint(
-                    "E_NAMED_ARGS",
-                    format!("function `{type_name}` takes positional arguments, not named ones"),
-                    span,
-                    format!("Pass the values in order: `{sig}`"),
-                );
-            } else {
-                let names = self.type_names();
-                self.err("E_UNKNOWN_TYPE", format!("unknown type `{type_name}`"), span)
-                    .fix_hint = hints::unknown_type(type_name, names.iter().map(String::as_str));
-            }
+            let names = self.type_names();
+            self.err("E_UNKNOWN_TYPE", format!("unknown type `{type_name}`"), span)
+                .fix_hint = hints::unknown_type(type_name, names.iter().map(String::as_str));
             return Ty::Unknown;
         };
         self.record_dep(format!("type:{type_name}"));
@@ -2217,8 +2500,30 @@ impl Checker {
             for cap in &sig.capabilities {
                 self.require_capability(*cap, callee, span);
             }
-            self.check_args(callee, &sig.signature, &sig.params, args, None, span);
-            return sig.ret;
+            self.check_swapped(callee, &sig, args, span);
+            if sig.type_params.is_empty() {
+                self.check_args(callee, &sig.signature, &sig.params, args, None, span);
+                return sig.ret;
+            }
+            let vars: HashMap<String, Ty> =
+                sig.type_params.iter().map(|p| (p.clone(), self.fresh())).collect();
+            let params: Vec<(String, Ty, bool)> =
+                sig.params.iter().map(|(n, t, i)| (n.clone(), t.substitute(&vars), *i)).collect();
+            let ret = sig.ret.substitute(&vars);
+            if let Some(e) = expected {
+                if !e.has_unknown() && self.could_unify(&ret, e) {
+                    self.unify(&ret, e);
+                }
+            }
+            self.check_args(callee, &sig.signature, &params, args, None, span);
+            for p in &sig.type_params {
+                let t = vars[p].clone();
+                if sig.key_params.contains(p) {
+                    self.key_sites.push((t.clone(), span));
+                }
+                self.type_arg_sites.push((t, span, format!("`{p}` of `{callee}`")));
+            }
+            return ret;
         }
         if callee == "old" {
             return self.check_old(args, span);
@@ -2229,6 +2534,33 @@ impl Checker {
             return Ty::Unknown;
         }
         self.check_builtin(callee, overloads, args, expected, span)
+    }
+
+    /// `transfer(to, from)` for `fn transfer(from, to)`: the names say that two arguments are swapped.
+    fn check_swapped(&mut self, callee: &str, sig: &FnSig, args: &[&CallArg], span: Span) {
+        // Tests and recursive calls swap on purpose often enough (symmetry, Euclid, Hanoi).
+        if !matches!(self.ret, RetCtx::Fn(_)) || self.block_id == format!("fn:{callee}") {
+            return;
+        }
+        let name_of = |i: usize| match args.get(i).map(|a| (&a.name, &a.expr.kind)) {
+            Some((None, ExprKind::Ident(n) | ExprKind::Field { field: n, .. })) if n.len() > 1 => Some(n),
+            _ => None,
+        };
+        for (i, (pi, _, _)) in sig.params.iter().enumerate() {
+            for (j, (pj, _, _)) in sig.params.iter().enumerate().skip(i + 1) {
+                if name_of(i) == Some(pj) && name_of(j) == Some(pi) {
+                    self.err_hint(
+                        "E_SWAPPED_ARGS",
+                        format!("arguments `{pj}` and `{pi}` are swapped: `{callee}` takes `{pi}` before `{pj}`"),
+                        span,
+                        format!(
+                            "Swap them; if the swap is intended, say so with names: `{callee}({pi}: {pj}, {pj}: {pi})`. Signature: `{}`",
+                            sig.signature
+                        ),
+                    );
+                }
+            }
+        }
     }
 
     fn check_args(
@@ -2247,12 +2579,28 @@ impl Checker {
                 span,
                 format!("Signature: `{signature}`"),
             );
+            if let (true, [only], Some(d)) = (callee == "range", args, self.last_error()) {
+                d.insert_before(only.span, "0, ");
+            }
         }
         for (i, arg) in args.iter().enumerate() {
             let Some((pname, pty, inout)) = params.get(i) else {
                 self.check_expr(&arg.expr, None);
                 continue;
             };
+            if let Some(name) = arg.name.as_ref().filter(|n| *n != pname) {
+                let known = params.iter().any(|(n, _, _)| n == name);
+                self.err_hint(
+                    "E_NAMED_ARGS",
+                    if known {
+                        format!("named argument `{name}` is out of order: `{callee}` expects `{pname}` here")
+                    } else {
+                        format!("`{callee}` has no parameter `{name}`; `{pname}` is expected here")
+                    },
+                    arg.span,
+                    format!("Give the arguments in the order of `{signature}`"),
+                );
+            }
             if *inout && !arg.is_inout {
                 self.err_hint(
                     "E_MISSING_INOUT",
@@ -2263,6 +2611,11 @@ impl Checker {
                         shorten(&format_expr_flat(&arg.expr)),
                         if args.len() > i + 1 { ", ..." } else { "" }),
                 );
+                if arg.expr.place_root().is_some() {
+                    if let Some(d) = self.last_error() {
+                        d.insert_before(arg.expr.span, "inout ");
+                    }
+                }
             } else if arg.is_inout && !*inout {
                 self.err_hint(
                     "E_UNEXPECTED_INOUT",
@@ -2270,6 +2623,9 @@ impl Checker {
                     arg.span,
                     "Remove `inout` from this argument",
                 );
+                if let Some(d) = self.last_error().filter(|_| arg.name.is_none()) {
+                    d.edit(Span { end: arg.expr.span.start, ..arg.span }, "");
+                }
             }
             let aty = match (i, &first_ty) {
                 (0, Some(t)) => t.clone(),
@@ -2335,14 +2691,23 @@ impl Checker {
                 span,
                 format!("Write `{callee}({})`", form.join(", ")),
             );
+            if args.len() == s.fields.len() && args.iter().all(|a| a.name.is_none() && !a.is_inout) {
+                if let Some(d) = self.last_error() {
+                    for (a, (field, _)) in args.iter().zip(&s.fields) {
+                        d.insert_before(a.span, format!("{field}: "));
+                    }
+                }
+            }
             return;
         }
-        let variant_of = self
-            .enums
-            .values()
-            .find(|e| e.variants.iter().any(|(v, _)| v == callee))
-            .map(|e| e.name.clone());
-        let hint = match variant_of {
+        let variant_of = self.enum_with(callee);
+        let rename = match &variant_of {
+            Some((en, true)) => Some(format!("{en}.{callee}")),
+            Some(_) => None,
+            None if self.peek_var(callee).is_some() => None,
+            None => hints::renamed_fn(callee).map(str::to_string),
+        };
+        let hint = match variant_of.map(|(en, _)| en) {
             Some(en) => Some(format!("Enum variants are always qualified: `{en}.{callee}(...)`")),
             None if self.peek_var(callee).is_some() => {
                 Some(format!("`{callee}` is a variable; functions are not values in Blocks"))
@@ -2359,8 +2724,11 @@ impl Checker {
                 })
             }
         };
-        self.err("E_UNDEFINED_FN", format!("undefined function `{callee}`"), span)
-            .fix_hint = hint;
+        let d = self.err("E_UNDEFINED_FN", format!("undefined function `{callee}`"), span);
+        d.fix_hint = hint;
+        if let Some(new) = rename {
+            d.edit_word(span, callee, new);
+        }
     }
 
     fn check_builtin(
@@ -2374,10 +2742,18 @@ impl Checker {
         if let Some(cap) = overloads[0].capability() {
             self.require_capability(cap, callee, span);
         }
+        if overloads[0].group == "world" && !matches!(self.ret, RetCtx::Test) {
+            self.err_hint(
+                "E_TEST_ONLY",
+                format!("`{callee}` controls the simulated world of a test and does not exist outside of `test` blocks"),
+                span,
+                "Call it in the `test` block, before the function under test",
+            );
+        }
         // Overloads of one name differ only in the type of their first parameter.
         let mut first_ty = None;
         let mut chosen = overloads[0];
-        if overloads.len() > 1 {
+        if overloads.len() > 1 || hints::for_map(callee).is_some() {
             if let Some(a) = args.first() {
                 let same_ret = overloads.iter().all(|b| b.decl.ret_ty == b.decl.params[0].ty);
                 let hint = if same_ret { expected } else { None };
@@ -2414,12 +2790,20 @@ impl Checker {
                             }
                             _ => {}
                         }
-                        self.err_hint(
+                        // `get(map, key)`
+                        let for_map = hints::for_map(callee).filter(|_| matches!(t, Ty::Map(..)));
+                        if let Some(name) = for_map {
+                            hint = format!("For maps use `{name}`");
+                        }
+                        let d = self.err_hint(
                             "E_TYPE_MISMATCH",
                             format!("`{callee}` does not accept `{}`", t.display()),
                             a.expr.span,
                             hint,
                         );
+                        if let Some(name) = for_map {
+                            d.edit_word(span, callee, name);
+                        }
                         return Ty::Unknown;
                     }
                 }
@@ -2507,6 +2891,7 @@ impl Checker {
     fn check_pipe(&mut self, lhs: &Expr, stage: &PipeStage, expected: Option<&Ty>, span: Span) -> Ty {
         if let PipeStage::Call { callee, extra_args } = stage {
             let first = CallArg {
+                name: None,
                 is_inout: false,
                 expr: lhs.clone(),
                 span: lhs.span,
@@ -2575,12 +2960,14 @@ impl Checker {
                     Ty::Var(_) => {
                         self.need_annotation(body.span);
                     }
-                    other => self.err_hint(
-                        "E_CMP_OP",
-                        format!("`sort_by` keys must be `Int`, `Float`, `Str`, or `Bool`, found `{}`", other.display()),
-                        body.span,
-                        "Return a single field; for several keys, sort by the least important key first (the sort is stable)",
-                    ),
+                    other => {
+                        self.err_hint(
+                            "E_CMP_OP",
+                            format!("`sort_by` keys must be `Int`, `Float`, `Str`, or `Bool`, found `{}`", other.display()),
+                            body.span,
+                            "Return a single field; for several keys, sort by the least important key first (the sort is stable)",
+                        );
+                    }
                 }
                 Ty::list(elem)
             }
@@ -2601,32 +2988,12 @@ impl Checker {
             );
             return;
         }
-        let mut seen: Vec<String> = Vec::new();
-        let mut catch_all: Option<usize> = None;
-
+        let errors_before = self.errors.len();
         for arm in arms {
-            let pspan = arm.pattern.span();
-            if let Some(line) = catch_all {
-                self.err_hint(
-                    "E_UNREACHABLE_ARM",
-                    format!("this arm can never match: line {line} already catches everything"),
-                    pspan,
-                    "Move the catch-all arm to the end, or remove this arm",
-                );
-            }
             self.push_scope();
-            if let Some(key) = self.check_pattern(&arm.pattern, scrutinee) {
-                if seen.contains(&key) {
-                    self.err_hint(
-                        "E_UNREACHABLE_ARM",
-                        format!("`{key}` is already handled by an earlier arm"),
-                        pspan,
-                        "Merge the two arms (use `if` inside one arm for extra conditions)",
-                    );
-                }
-                seen.push(key);
-            } else {
-                catch_all.get_or_insert(pspan.line);
+            self.check_pattern(&arm.pattern, scrutinee, false);
+            if let Some(g) = &arm.guard {
+                self.check_cond(g);
             }
             match want {
                 Some(w) => self.check_value_block(&arm.body, w, arm.span, false),
@@ -2634,70 +3001,85 @@ impl Checker {
             }
             self.pop_scope();
         }
-
-        let missing = self.missing_patterns(scrutinee, &seen);
-        match (catch_all, missing) {
-            (None, Some(missing)) => {
-                let list = missing.join(", ");
-                let hint = if missing == ["_"] {
-                    "Add a fallback arm: `case _ => ...`".to_string()
-                } else {
-                    let arms: Vec<String> =
-                        missing.iter().map(|m| format!("`case {m} => ...`")).collect();
-                    format!("Add {}", arms.join(", "))
-                };
-                self.err_hint(
-                    "E_NON_EXHAUSTIVE_MATCH",
-                    format!("`match` on `{}` does not handle: {list}", scrutinee.display()),
-                    span,
-                    hint,
-                );
-            }
-            (Some(line), None) if arms.len() > 1 => {
-                let at = arms.iter().map(|a| a.pattern.span()).find(|s| s.line == line);
-                self.warn(
-                    "W_UNREACHABLE_ARM",
-                    "every case is already handled, so this catch-all arm never runs",
-                    at.unwrap_or(span),
-                    "Remove it: then adding a new variant later becomes a compile error instead of a silent fallback",
-                );
-            }
-            _ => {}
+        let scrutinee = self.zonk(scrutinee);
+        let broken = self.errors[errors_before..].iter().any(|e| {
+            arms.iter().any(|a| {
+                let (p, at) = (a.pattern.span(), e.span);
+                at.file == p.file && p.start <= at.start && at.end <= p.end
+            })
+        });
+        if !broken && scrutinee != Ty::Unknown {
+            self.check_coverage(&scrutinee, arms, span);
         }
     }
 
-    /// Patterns still needed, or `None` when `seen` covers the type completely.
-    fn missing_patterns(&self, scrutinee: &Ty, seen: &[String]) -> Option<Vec<String>> {
-        let all: Vec<(String, String)> = match scrutinee {
-            Ty::Bool => vec![("true".into(), "true".into()), ("false".into(), "false".into())],
-            Ty::Option(_) => vec![("some".into(), "some(value)".into()), ("none".into(), "none".into())],
-            Ty::Result(_, _) => vec![("ok".into(), "ok(value)".into()), ("err".into(), "err(error)".into())],
-            Ty::Enum(name) => self
-                .enums
-                .get(name)?
-                .variants
-                .iter()
-                .map(|(v, fs)| (format!("{name}.{v}"), variant_form(name, v, fs)))
-                .collect(),
-            Ty::Unknown => return None,
-            _ => return Some(vec!["_".into()]),
-        };
-        let missing: Vec<String> = all
-            .into_iter()
-            .filter(|(key, _)| !seen.contains(key))
-            .map(|(_, form)| form)
-            .collect();
-        (!missing.is_empty()).then_some(missing)
+    /// Every value must have an arm, and every arm a value.
+    fn check_coverage(&mut self, scrutinee: &Ty, arms: &[MatchArm], span: Span) {
+        let enums = self.enums.clone();
+        let space = Space::new(&enums);
+        let mut handled: Vec<&Pattern> = Vec::new();
+        for arm in arms {
+            let alternatives = match &arm.pattern {
+                Pattern::Or(ps, _) => ps.as_slice(),
+                p => std::slice::from_ref(p),
+            };
+            for p in alternatives {
+                let text = format_pattern(p);
+                if !space.is_useful(&handled, p, scrutinee) {
+                    let earlier = handled.iter().find(|h| h.is_catch_all());
+                    match earlier {
+                        Some(h) => self.err_hint(
+                            "E_UNREACHABLE_ARM",
+                            format!("this arm can never match: line {} already catches everything", h.span().line),
+                            p.span(),
+                            "Move the catch-all arm to the end, or remove this arm",
+                        ),
+                        None if p.is_catch_all() => {
+                            self.warn(
+                                "W_UNREACHABLE_ARM",
+                                "every case is already handled, so this catch-all arm never runs",
+                                p.span(),
+                                "Remove it: then adding a new variant later becomes a compile error instead of a silent fallback",
+                            );
+                            continue;
+                        }
+                        None => self.err_hint(
+                            "E_UNREACHABLE_ARM",
+                            format!("`{text}` is already handled by an earlier arm"),
+                            p.span(),
+                            "Remove this arm, or put the more specific pattern first",
+                        ),
+                    };
+                }
+                if arm.guard.is_none() {
+                    handled.push(p);
+                }
+            }
+        }
+        let missing = space.missing(&handled, scrutinee);
+        if missing.is_empty() {
+            return;
+        }
+        let forms: Vec<String> = missing.iter().map(|m| format!("`case {m} => ...`")).collect();
+        let guarded = arms.iter().any(|a| a.guard.is_some());
+        let note = if guarded { " (an arm with an `if` condition does not count, since the condition may be false)" } else { "" };
+        self.err_hint(
+            "E_NON_EXHAUSTIVE_MATCH",
+            format!("`match` on `{}` does not handle: {}{note}", scrutinee.display(), missing.join(", ")),
+            span,
+            if missing == ["_"] {
+                "Add a fallback arm: `case _ => ...`".to_string()
+            } else {
+                format!("Add {}", forms.join(", "))
+            },
+        );
     }
 
-    /// Checks one pattern, defines its bindings and returns its identity (`None` for catch-alls).
-    fn check_pattern(&mut self, pat: &Pattern, scrutinee: &Ty) -> Option<String> {
+    /// Checks one pattern and defines its variables. Alternatives (`a | b`) cannot have any.
+    fn check_pattern(&mut self, pat: &Pattern, scrutinee: &Ty, in_or: bool) {
         let span = pat.span();
-        let bind = |this: &mut Self, name: &str, ty: Ty| {
-            this.define_var(name, ty, false, VarKind::Binding, span);
-        };
         match pat {
-            Pattern::Wildcard(_) => None,
+            Pattern::Wildcard(_) => {}
             Pattern::Bind(name, _) => {
                 let variant_of = match scrutinee {
                     Ty::Enum(e) => self
@@ -2708,101 +3090,117 @@ impl Checker {
                     _ => None,
                 };
                 if variant_of.is_some() || name.starts_with(|c: char| c.is_ascii_uppercase()) {
-                    let hint = match variant_of {
+                    let hint = match &variant_of {
                         Some(form) => format!("Write `case {form} => ...`"),
                         None => "Enum patterns are qualified (`case Enum.Variant => ...`); constants cannot be patterns, compare them with `if`".to_string(),
                     };
-                    self.err_hint(
+                    let d = self.err_hint(
                         "E_PATTERN_BIND_VARIANT",
                         format!("`case {name}` would match everything and bind it to a new variable `{name}`"),
                         span,
                         hint,
                     );
-                    return Some(name.clone());
+                    if let Some(form) = variant_of.filter(|f| !f.contains('(')) {
+                        d.edit(span, form);
+                    }
+                    return;
                 }
-                bind(self, name, scrutinee.clone());
-                None
+                if in_or {
+                    self.err_hint(
+                        "E_PATTERN_OR_BIND",
+                        format!("`{name}` cannot be bound inside alternatives (`a | b`)"),
+                        span,
+                        "Use `_` for the value, or write one arm per alternative",
+                    );
+                }
+                self.define_var(name, scrutinee.clone(), false, VarKind::Binding, span);
             }
-            Pattern::IntLit(n, _) => {
+            Pattern::IntLit(_, _) => {
                 self.expect(scrutinee, &Ty::Int, span);
-                Some(n.to_string())
             }
-            Pattern::BoolLit(b, _) => {
+            Pattern::BoolLit(_, _) => {
                 self.expect(scrutinee, &Ty::Bool, span);
-                Some(b.to_string())
             }
-            Pattern::StrLit(s, _) => {
+            Pattern::StrLit(_, _) => {
                 self.expect(scrutinee, &Ty::Str, span);
-                Some(crate::fmt::quote_str(s))
             }
             Pattern::NoneLit(_) => {
                 let any = self.fresh();
                 self.expect_pattern(scrutinee, &Ty::option(any), "none", span);
-                Some("none".into())
             }
-            Pattern::Some(name, _) => {
+            Pattern::Some(inner, _) => {
                 let t = self.fresh();
-                let ok = self.expect_pattern(scrutinee, &Ty::option(t.clone()), "some(...)", span);
-                let t = if ok { self.zonk(&t) } else { Ty::Unknown };
-                bind(self, name, t);
-                Some("some".into())
+                let hit = self.expect_pattern(scrutinee, &Ty::option(t.clone()), "some(...)", span);
+                let t = if hit { self.zonk(&t) } else { Ty::Unknown };
+                self.check_pattern(inner, &t, in_or);
             }
-            Pattern::Ok(name, _) | Pattern::Err(name, _) => {
+            Pattern::Ok(inner, _) | Pattern::Err(inner, _) => {
                 let (o, e) = (self.fresh(), self.fresh());
                 let is_ok = matches!(pat, Pattern::Ok(_, _));
                 let form = if is_ok { "ok(...)" } else { "err(...)" };
                 let hit = self.expect_pattern(scrutinee, &Ty::result(o.clone(), e.clone()), form, span);
                 let t = if hit { self.zonk(if is_ok { &o } else { &e }) } else { Ty::Unknown };
-                bind(self, name, t);
-                Some(if is_ok { "ok" } else { "err" }.into())
+                self.check_pattern(inner, &t, in_or);
             }
             Pattern::EnumVariant {
                 enum_name,
                 variant,
-                bindings,
+                args,
                 ..
             } => {
-                let key = Some(format!("{enum_name}.{variant}"));
-                let Some(esig) = self.enums.get(enum_name).cloned() else {
-                    let names = self.type_names();
-                    self.err("E_UNKNOWN_TYPE", format!("unknown enum `{enum_name}`"), span)
-                        .fix_hint = hints::did_you_mean(enum_name, names.iter().map(String::as_str));
-                    for b in bindings {
-                        bind(self, b, Ty::Unknown);
+                let fields = self.variant_fields(enum_name, variant, scrutinee, span);
+                if let Some(fields) = &fields {
+                    if args.len() != fields.len() {
+                        self.err_hint(
+                            "E_PATTERN_ARITY",
+                            format!(
+                                "`{enum_name}.{variant}` carries {} value(s), but the pattern has {}",
+                                fields.len(),
+                                args.len()
+                            ),
+                            span,
+                            format!("Write `case {} => ...` (use `_` for values you do not need)", variant_form(enum_name, variant, fields)),
+                        );
                     }
-                    return key;
-                };
-                self.record_dep(format!("enum:{enum_name}"));
-                self.expect(scrutinee, &Ty::Enum(enum_name.clone()), span);
-                let fields = match esig.variants.iter().find(|(v, _)| v == variant) {
-                    Some((_, fields)) => fields.clone(),
-                    None => {
-                        self.unknown_variant(&esig, variant, span);
-                        for b in bindings {
-                            bind(self, b, Ty::Unknown);
-                        }
-                        return key;
-                    }
-                };
-                if bindings.len() != fields.len() {
-                    self.err_hint(
-                        "E_PATTERN_ARITY",
-                        format!(
-                            "`{enum_name}.{variant}` carries {} value(s), but the pattern binds {}",
-                            fields.len(),
-                            bindings.len()
-                        ),
-                        span,
-                        format!("Write `case {} => ...` (use `_` for values you do not need)", variant_form(enum_name, variant, &fields)),
-                    );
                 }
-                for (i, b) in bindings.iter().enumerate() {
-                    let t = fields.get(i).map(|(_, t)| t.clone()).unwrap_or(Ty::Unknown);
-                    bind(self, b, t);
+                for (i, a) in args.iter().enumerate() {
+                    let t = fields.as_ref().and_then(|f| f.get(i)).map(|(_, t)| t.clone());
+                    self.check_pattern(a, &t.unwrap_or(Ty::Unknown), in_or);
                 }
-                key
             }
+            Pattern::Or(ps, _) => ps.iter().for_each(|p| self.check_pattern(p, scrutinee, true)),
         }
+    }
+
+    /// Payload of `Enum.Variant` in a pattern, or `None` after reporting why there is none.
+    fn variant_fields(&mut self, enum_name: &str, variant: &str, scrutinee: &Ty, span: Span) -> Option<Vec<(String, Ty)>> {
+        if enum_name.is_empty() {
+            let owner = match self.zonk(scrutinee) {
+                Ty::Enum(e) => self.enums.get(&e).cloned().filter(|s| s.variants.iter().any(|(v, _)| v == variant)),
+                _ => None,
+            };
+            let hint = match &owner {
+                Some(e) => format!("Write `case {}.{variant}(...) => ...`", e.name),
+                None => "Enum patterns are qualified (`case Enum.Variant(x) => ...`)".to_string(),
+            };
+            let d = self.err_hint("E_PATTERN_BIND_VARIANT", format!("`{variant}(...)` does not say which enum it belongs to"), span, hint);
+            let owner = owner?;
+            d.insert_before(span, format!("{}.", owner.name));
+            return owner.variants.into_iter().find(|(v, _)| v == variant).map(|(_, f)| f);
+        }
+        let Some(esig) = self.enums.get(enum_name).cloned() else {
+            let names = self.type_names();
+            self.err("E_UNKNOWN_TYPE", format!("unknown enum `{enum_name}`"), span)
+                .fix_hint = hints::did_you_mean(enum_name, names.iter().map(String::as_str));
+            return None;
+        };
+        self.record_dep(format!("enum:{enum_name}"));
+        self.expect(scrutinee, &Ty::Enum(enum_name.to_string()), span);
+        let fields = esig.variants.iter().find(|(v, _)| v == variant).map(|(_, f)| f.clone());
+        if fields.is_none() {
+            self.unknown_variant(&esig, variant, span);
+        }
+        fields
     }
 
     fn expect_pattern(&mut self, scrutinee: &Ty, shape: &Ty, form: &str, span: Span) -> bool {
@@ -2823,6 +3221,8 @@ impl Checker {
     }
 }
 
+const PARAM_HINT: &str = "A type parameter stands for any type: values can only be compared with `==`, turned into text, and passed on. Use a concrete type, or compute this in the caller";
+
 fn scrutinee_name(t: &Ty) -> &str {
     match t {
         Ty::Enum(n) | Ty::Struct(n) => n,
@@ -2831,7 +3231,7 @@ fn scrutinee_name(t: &Ty) -> &str {
 }
 
 /// `Enum.Variant` or `Enum.Variant(a, b)`, ready to paste.
-fn variant_form(enum_name: &str, variant: &str, fields: &[(String, Ty)]) -> String {
+pub fn variant_form(enum_name: &str, variant: &str, fields: &[(String, Ty)]) -> String {
     if fields.is_empty() {
         return format!("{enum_name}.{variant}");
     }

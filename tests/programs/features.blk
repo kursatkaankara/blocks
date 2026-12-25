@@ -1,0 +1,149 @@
+enum Token
+    Num(value: Int)
+    Op(symbol: Str)
+    Done
+end
+
+enum Tree
+    Leaf
+    Node(left: Tree, value: Int, right: Tree)
+end
+
+type Range
+    lo: Int
+    hi: Int
+    invariant lo <= hi
+end
+
+type Account
+    name: Str
+    balance: Int
+    log: List[Int]
+    span: Range
+    invariant balance >= 0
+    invariant len(log) < 5  # small log
+end
+
+fn first[T](xs: List[T]) -> T?
+    if len(xs) == 0
+        return none
+    end
+    some xs[0]
+end
+
+fn group[K, V](keys: List[K], value: V) -> Map[K, List[V]]
+    mut out: Map[K, List[V]] = #{}
+    for k in keys
+        mut old = unwrap_or(map_get(out, k), [])
+        push(inout old, value)
+        map_set(inout out, k, old)
+    end
+    out
+end
+
+fn swap_ends[T](inout xs: List[T])
+    ensure len(xs) == old(len(xs))
+
+    if len(xs) > 1
+        let a = xs[0]
+        xs[0] = xs[len(xs) - 1]
+        xs[len(xs) - 1] = a
+    end
+end
+
+fn describe(t: Token?) -> Str
+    match t
+        case some(Token.Num(0)) => "zero"
+        case some(Token.Num(n)) if n < 0 => "negative ${n}"
+        case some(Token.Num(1 | 2 | 3)) => "small"
+        case some(Token.Num(n)) => "number ${n}"
+        case some(Token.Op("+" | "-")) => "additive"
+        case some(Token.Op(s)) => "op ${s}"
+        case some(Token.Done) | none => "end"
+    end
+end
+
+fn insert_tree(t: Tree, v: Int) -> Tree
+    match t
+        case Tree.Leaf => Tree.Node(Tree.Leaf, v, Tree.Leaf)
+        case Tree.Node(l, x, r) if v < x => Tree.Node(insert_tree(l, v), x, r)
+        case Tree.Node(l, x, r) => Tree.Node(l, x, insert_tree(r, v))
+    end
+end
+
+fn shape(t: Tree) -> Str
+    match t
+        case Tree.Leaf => "leaf"
+        case Tree.Node(Tree.Leaf, v, Tree.Leaf) => "single ${v}"
+        case Tree.Node(Tree.Node(_, a, _), b, _) if a == b => "twin"
+        case Tree.Node(Tree.Node(_, a, _), _, _) => "left ${a}"
+        case Tree.Node(_, _, Tree.Node(_, c, _)) => "right ${c}"
+    end
+end
+
+fn scan(words: List[Str]) -> Int
+    mut total = 0
+    for w in words
+        match parse_int(w)
+            case ok(0) =>
+                break
+            case ok(n) if n < 0 =>
+                continue
+            case ok(n) =>
+                total += n
+            case err(_) =>
+                total += 100
+        end
+    end
+    total
+end
+
+fn sign(n: Int) -> Str
+    match n
+        case 0 => "zero"
+        case 1 | 2 | 3 => "few"
+        case m if m > 100 => "many ${m}"
+        case _ => "some"
+    end
+end
+
+fn main() uses io
+    println(first([3, 4]))
+    println(first(["a"]))
+    println(group(["a", "b", "a"], 1.5))
+    println(group([2, 1, 2], "x"))
+    mut xs = ["p", "q", "r"]
+    swap_ends(inout xs)
+    println(xs)
+    for t in [
+        some Token.Num(0),
+        some Token.Num(-4),
+        some Token.Num(2),
+        some Token.Num(9),
+        some Token.Op("-"),
+        some Token.Op("*"),
+        some Token.Done,
+        none,
+    ]
+        println(describe(t))
+    end
+    mut tree = Tree.Leaf
+    for v in [5, 2, 8, 2]
+        tree = insert_tree(tree, v)
+        println(shape(tree))
+    end
+    println(tree)
+    println(scan(["1", "x", "-5", "7", "0", "9"]))
+    for n in [0, 2, 101, 50]
+        println(sign(n))
+    end
+    mut acc = Account(name: "Ada", balance: 5, log: [], span: Range(lo: 1, hi: 2))
+    acc.balance += 3
+    push(inout acc.log, 1)
+    acc.span.hi = 9
+    acc = acc with (balance: 1, name: "Bob")
+    println(acc)
+    mut accs = [acc]
+    accs[len(accs) - 1].span.lo = 4
+    println(accs)
+end

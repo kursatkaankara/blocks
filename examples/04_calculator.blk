@@ -60,16 +60,14 @@ fn parse_atom(tokens: List[Token], at: Int) -> Parsed ! Str
 
     match get(tokens, at)
         case none => err "unexpected end"
-        case some(t) => match t
-            case Token.Num(n) => ok Parsed(expr: Expr.Lit(n), next: at + 1)
-            case Token.Open =>
-                let inner = parse_expr(tokens, at + 1, 1)?
-                if get(tokens, inner.next) != some Token.Close
-                    return err "missing `)`"
-                end
-                return ok inner with (next: inner.next + 1)
-            case _ => err "expected a number at token ${at}"
-        end
+        case some(Token.Num(n)) => ok Parsed(expr: Expr.Lit(n), next: at + 1)
+        case some(Token.Open) =>
+            let inner = parse_expr(tokens, at + 1, 1)?
+            if get(tokens, inner.next) != some Token.Close
+                return err "missing `)`"
+            end
+            return ok inner with (next: inner.next + 1)
+        case _ => err "expected a number at token ${at}"
     end
 end
 
@@ -79,20 +77,20 @@ fn parse_expr(tokens: List[Token], at: Int, min_level: Int) -> Parsed ! Str
     mut left = parse_atom(tokens, at)?
     while true
         match get(tokens, left.next)
-            case some(t) => match t
-                case Token.Op(op) =>
-                    if precedence(op) < min_level
-                        return ok left
-                    end
-                    let right = parse_expr(tokens, left.next + 1, precedence(op) + 1)?
-                    left = Parsed(expr: Expr.Bin(op, left.expr, right.expr), next: right.next)
-                case _ =>
-                    return ok left
-            end
-            case none =>
+            case some(Token.Op(op)) if precedence(op) >= min_level =>
+                let right = parse_expr(tokens, left.next + 1, precedence(op) + 1)?
+                left = Parsed(expr: Expr.Bin(op, left.expr, right.expr), next: right.next)
+            case _ =>
                 return ok left
         end
     end
+end
+
+test "digits and precedence"
+    assert is_digit("0") and is_digit("9")
+    assert not is_digit("10") and not is_digit("x")
+    assert_eq(precedence("*") - precedence("+"), 1)
+    assert_eq(precedence("/"), 2)
 end
 
 fn eval(e: Expr) -> Int ! Str

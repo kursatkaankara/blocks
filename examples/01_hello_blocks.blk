@@ -60,3 +60,7 @@ test "format_report"
     assert_eq(format_report("Q1", [2, -1, 4]), ok "Q1 -> count=2, total=6, peak=4, mean=3.0")
     assert is_err(format_report("Q1", []))
 end
+
+test "only values above zero are positive"
+    assert_eq(analyze_positive([0, 1]), ok Summary(count: 1, total: 1, peak: 1, mean: 1.0))
+end

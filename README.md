@@ -42,6 +42,10 @@ test "özet doğru hesaplanır"
     assert_eq(summarize([]), err "girdi listesi boş olamaz")
     assert_eq(summarize([-3]), err "pozitif değer bulunamadı")
 end
+
+test "sıfır pozitif sayılmaz"
+    assert_eq(summarize([0, 1]), ok Summary(count: 1, total: 1, mean: 1.0))
+end
 ```
 
 ---
@@ -59,10 +63,14 @@ blocks patch --from - --json  bloğu ve testlerini birlikte gönder
 
 Her `patch` ve `verify` aynı adımlardan geçer:
 
-1. **Denetim:** Tipler, `inout` ayrıklığı, yetkiler, eksiksiz `match`, kullanılmayan sonuçlar. Bütün blokların hataları tek seferde raporlanır.
-2. **Testler:** Bütün `test` blokları çalışır. Sonsuz döngü ve sonsuz özyineleme durdurulup raporlanır.
-3. **Üretilmiş girdiler:** Her saf fonksiyon, `require` koşullarını sağlayan 200 girdiyle denenir. Bir çökme veya bozulan `ensure` bulunursa girdi en küçük hâline indirgenir ve hazır bir `test` bloğu olarak geri verilir.
-4. **Kapsam:** Hiçbir testin çalıştırmadığı satırlar listelenir. `--strict` ile bunlar da hatadır.
+1. **Onarım (yalnızca `patch`):** Tek bir doğru karşılığı olan yazım hataları kendiliğinden düzeltilir: `&&`, `xs.len()`, `None`, `String`, unutulmuş `inout`, `let` ile tanımlanıp değiştirilen değişken. Yapılanlar `applied_fixes` altında listelenir. Karar gerektiren hiçbir şeye dokunulmaz. Aynı işi dosyalar için `blocks fix` yapar.
+2. **Denetim:** Tipler, `inout` ayrıklığı, yetkiler, eksiksiz `match`, kullanılmayan sonuçlar, yer değiştirmiş argümanlar. Bütün blokların hataları tek seferde raporlanır.
+3. **Testler:** Bütün `test` blokları simüle edilmiş bir dünyada çalışır; gerçek dosyalara, saate veya ortama dokunmaz. Sonsuz döngü ve sonsuz özyineleme durdurulup raporlanır.
+4. **Üretilmiş girdiler:** Her fonksiyon, `require` ve `invariant` koşullarını sağlayan 200 girdiyle denenir. Dosya okuyan fonksiyonlara dosyalar da üretilir. Bir çökme veya bozulan sözleşme bulunursa girdi en küçük hâline indirgenir ve hazır bir `test` bloğu olarak geri verilir.
+5. **Kapsam:** Hiçbir testin çalıştırmadığı satırlar listelenir.
+6. **Sabitleme:** Kodda küçük değişiklikler denenir (`>=` yerine `>`, `+` yerine `-`, `5` yerine `6`). Sonucu değiştiren ama hiçbir testin fark etmediği bir değişiklik varsa `W_UNPINNED` bunu girdisi ve iki sonucuyla birlikte gösterir. Böylece testlerin kendisi de sınanmış olur.
+
+`--strict` ile 5. ve 6. adımların uyarıları da hatadır.
 
 Örnek: Aşağıdaki fonksiyonun hiç testi yok, ama `verify` boş listeyi kendisi bulur.
 
@@ -75,7 +83,14 @@ end
 error[T_DIV_ZERO] [in fn:average]: generated input breaks `fn:average`: `average([])` -> division by zero
 ```
 
-**Neyi garanti etmez:** `ok: true`, hiçbir aşamanın hata bulamadığı anlamına gelir; matematiksel bir ispat değildir. Hiçbir testin veya sözleşmenin anlatmadığı bir davranış denetlenemez. Üretilen sayılar küçüktür; 64 bit sınırındaki taşmalar ancak çalışırken yakalanır. Bu yüzden `patch`, silinen ya da zayıflatılan test ve sözleşmeleri ayrıca bildirir.
+Test yazılmış ama sınır değeri unutulmuşsa:
+
+```
+warning[W_UNPINNED] [in fn:grade]: no test or contract would notice these changes to `fn:grade`:
+  line 2, `>=` to `>`: `grade(50)` then returns "fail" instead of "pass"
+```
+
+**Neyi garanti etmez:** `ok: true`, hiçbir aşamanın hata bulamadığı anlamına gelir; matematiksel bir ispat değildir. Hangi sonucun doğru olduğunu yalnızca görevin kendisi söyleyebilir: kodun yaptığını tekrar eden bir test, yanlışı da sabitler. Üretilen sayılar küçüktür; 64 bit sınırındaki taşmalar ancak çalışırken yakalanır. Bu yüzden `patch`, silinen ya da zayıflatılan test ve sözleşmeleri ayrıca bildirir.
 
 ---
 
@@ -88,7 +103,11 @@ error[T_DIV_ZERO] [in fn:average]: generated input breaks `fn:average`: `average
 - **Gizli yan etki yoktur.** Konsol, dosya, ortam, saat ve rastgelelik `uses io`, `uses fs.read` gibi bildirimler ister. `blocks audit` kimin neye eriştiğini gösterir.
 - **`null` ve istisna yoktur.** `T?` ve `T ! E` kullanılır; dönen bir hatayı görmezden gelmek derleme hatasıdır.
 - **Tam sayı taşması, sıfıra bölme ve geçersiz indis** her iki arka uçta da aynı kod ve konumla durdurulur.
-- **Sözleşmeler çalışır.** `require` çağıranın, `ensure` fonksiyonun sorumluluğudur; `old(x)` girişteki değeri verir.
+- **Sözleşmeler çalışır.** `require` çağıranın, `ensure` fonksiyonun sorumluluğudur; `old(x)` girişteki değeri verir. Bir `type` içindeki `invariant` o tipin her değeri için, her değişiklikten sonra geçerlidir.
+- **Testler kural da anlatabilir.** `test "..." for xs: List[Int]` 200 üretilmiş girdiyle çalışır; kaydet ve geri yükle gibi kurallar için uygundur.
+- **Kalıplar iç içe yazılabilir:** `case some(Token.Num(n)) if n > 0 => n`. Unutulan durum örneğiyle birlikte bildirilir.
+- **Genel fonksiyonlar vardır:** `fn first[T](xs: List[T]) -> T?`.
+- **Yer değiştirmiş argümanlar yakalanır.** `fn move(from, to)` için `move(to, from)` derlenmez; gerçekten isteniyorsa `move(from: to, to: from)` yazılır.
 
 Ayrıntılar: [docs/SPEC.md](docs/SPEC.md). Ajan talimatları: [AGENTS.md](AGENTS.md).
 
@@ -111,6 +130,18 @@ Ayrıntılar: [docs/SPEC.md](docs/SPEC.md). Ajan talimatları: [AGENTS.md](AGENT
 
 Bütün komutlar için `blocks --help`.
 
+### Ajanlara araç olarak bağlama
+
+`blocks mcp`, komutları Model Context Protocol araçları olarak sunar (`guide`, `map`, `inspect`, `patch`, `verify`, `fix`, `audit`):
+
+```json
+{
+  "mcpServers": {
+    "blocks": { "command": "/tam/yol/blocks", "args": ["mcp"] }
+  }
+}
+```
+
 ---
 
 ## Performans
@@ -132,9 +163,11 @@ Blocks'un Rust'tan yavaş kalmasının nedeni her tam sayı işleminde taşma de
 | Yol | Görev |
 | :--- | :--- |
 | `src/lexer.rs`, `src/parser.rs`, `src/ast.rs` | Hatalardan toparlanan ayrıştırıcı |
-| `src/checker.rs`, `src/hints.rs`, `src/builtins.rs` | Tip çıkarımı, güvenlik kuralları, düzeltme önerileri, hazır fonksiyonlar |
-| `src/interp.rs` | VM: sınırlar, kapsam ölçümü, çalışma zamanı hataları |
-| `src/fuzz.rs`, `src/verify.rs`, `src/patch.rs` | Üretilmiş girdiler, doğrulama raporu, atomik yama |
+| `src/checker.rs`, `src/patterns.rs`, `src/builtins.rs` | Tip çıkarımı, güvenlik kuralları, kalıpların eksiksizliği, hazır fonksiyonlar |
+| `src/hints.rs`, `src/fix.rs` | Düzeltme önerileri ve kendiliğinden onarım |
+| `src/interp.rs`, `src/world.rs` | VM: sınırlar, kapsam ölçümü, çalışma zamanı hataları; testlerin simüle dünyası |
+| `src/fuzz.rs`, `src/pin.rs` | Üretilmiş girdiler; testlerin fark etmediği değişiklikler |
+| `src/verify.rs`, `src/patch.rs`, `src/mcp.rs` | Doğrulama raporu, atomik yama, MCP sunucusu |
 | `src/codegen_rust.rs`, `src/runtime_prelude.rs` | Yerel derleme |
 | `src/agent.rs`, `src/fmt.rs`, `src/guide.md` | `map`, `inspect`, `audit`; biçimlendirici; dil kılavuzu |
 | `tests/` | Hata sınıfları, biçimlendirme, ajan döngüsü ve VM ile yerel derlemenin eşdeğerliği |
