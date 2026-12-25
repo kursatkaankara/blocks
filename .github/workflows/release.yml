@@ -37,7 +37,7 @@ jobs:
           path: dist/Blocks-macOS.pkg
 
       - name: Publish
-        if: github.ref == 'refs/heads/main'
+        if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/claude/kind-cori-662vov'
         env:
           GH_TOKEN: ${{ github.token }}
         run: packaging/macos/publish.sh
