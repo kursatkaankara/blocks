@@ -1,6 +1,6 @@
 [package]
 name = "blocks-lang"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "Blocks (.blk) — An AI-agent-native programming language combining Python readability with Rust speed and capability safety."
 license = "MIT"

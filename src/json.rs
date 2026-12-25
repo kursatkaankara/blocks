@@ -15,6 +15,14 @@ impl Json {
         Json::Str(s.into())
     }
 
+    pub fn opt_str(s: Option<&str>) -> Self {
+        s.map(Json::str).unwrap_or(Json::Null)
+    }
+
+    pub fn strs<S: Into<String>>(items: impl IntoIterator<Item = S>) -> Self {
+        Json::Arr(items.into_iter().map(|s| Json::Str(s.into())).collect())
+    }
+
     pub fn obj(entries: Vec<(&str, Json)>) -> Self {
         Json::Obj(
             entries

@@ -1,0 +1,287 @@
+module tests.control
+
+# Statements, mutation through places, pattern matching, and pipelines.
+
+type Item
+    name: Str
+    qty: Int
+    tags: List[Str]
+end
+
+type Store
+    items: List[Item]
+    index: Map[Str, Int]
+    grid: List[List[Int]]
+end
+
+type Tree
+    value: Int
+    left: Tree?
+    right: Tree?
+end
+
+enum Expr
+    Num(value: Int)
+    Add(left: Expr, right: Expr)
+    Neg(inner: Expr)
+    Call(name: Str, args: List[Expr])
+end
+
+fn eval(e: Expr) -> Int ! Str
+    match e
+        case Expr.Num(v) => ok v
+        case Expr.Add(a, b) => ok eval(a)? + eval(b)?
+        case Expr.Neg(x) => ok -eval(x)?
+        case Expr.Call(name, args) =>
+            if name == "sum"
+                let vals = args |> map(|a| eval(a)?)
+                return ok sum(vals)
+            end
+            err "unknown function ${name}"
+    end
+end
+
+fn insert_tree(t: Tree?, v: Int) -> Tree
+    match t
+        case none => Tree(value: v, left: none, right: none)
+        case some(n) =>
+            if v < n.value
+                n with (left: some insert_tree(n.left, v))
+            else
+                n with (right: some insert_tree(n.right, v))
+            end
+    end
+end
+
+fn walk(t: Tree?) -> List[Int]
+    match t
+        case none => []
+        case some(n) => concat(concat(walk(n.left), [n.value]), walk(n.right))
+    end
+end
+
+fn classify(n: Int) -> Str
+    match n
+        case 0 => "zero"
+        case -1 => "minus one"
+        case 1 => "one"
+        case other =>
+            if other < 0
+                "negative"
+            elif other > 100
+                "huge ${other}"
+            else
+                "positive"
+            end
+    end
+end
+
+fn greet(name: Str) -> Str
+    return match name
+        case "ada" => "Hello, Ada"
+        case "" => "Hello?"
+        case who => "Hi " + who
+    end
+end
+
+fn both(a: Bool, b: Bool) -> Int
+    match a
+        case true => if b then 2 else 1
+        case false => 0
+    end
+end
+
+fn bump(inout n: Int, by: Int)
+    n += by
+end
+
+fn fill(inout xs: List[Int], n: Int) -> Int
+    for i in 0..n
+        push(inout xs, i * i)
+    end
+    bump(inout xs[0], 100)
+    return len(xs)
+end
+
+fn rename(inout it: Item, name: Str) -> Str
+    let before = it.name
+    it.name = name
+    push(inout it.tags, "renamed")
+    return before
+end
+
+fn mutate() uses io
+    mut s = Store(items: [], index: #{}, grid: [[1, 2], [3, 4]])
+    push(inout s.items, Item(name: "pen", qty: 2, tags: []))
+    push(inout s.items, Item(name: "ink", qty: 5, tags: ["wet"]))
+    map_set(inout s.index, "pen", 0)
+    s.items[0].qty += 40
+    s.items[1].tags[0] += "!"
+    s.grid[1][0] = s.grid[0][1] * 10
+    s.grid[s.grid[0][0]][1] -= 1
+    println(rename(inout s.items[1], "quill"))
+    println(s)
+
+    let copy = s
+    s.items[0].name = "changed"
+    println(copy.items[0].name + " " + s.items[0].name)
+
+    mut xs: List[Int] = []
+    println(fill(inout xs, 4))
+    println(pop(inout xs))
+    insert(inout xs, 1, 77)
+    println(remove_at(inout xs, 0))
+    println(xs)
+    xs[xs[1]] = 5
+    println(xs)
+    xs[0] /= 2
+    xs[0] %= 7
+    println(xs)
+
+    mut m = #{ "a": 1 }
+    map_set(inout m, "a", 2)
+    map_set(inout m, "b", 3)
+    println(map_remove(inout m, "a"))
+    println(map_remove(inout m, "zz"))
+    println(m)
+
+    mut f = 1.5
+    f *= 4.0
+    f -= 0.5
+    println(f)
+end
+
+fn loops() uses io
+    mut out: List[Int] = []
+    for i in 0..10
+        if i % 2 == 0
+            continue
+        end
+        if i > 7
+            break
+        end
+        push(inout out, i)
+    end
+    println(out)
+    for i in 3..=5
+        print("${i} ")
+    end
+    println("")
+    for i in 5..2
+        println("never ${i}")
+    end
+    mut n = 27
+    mut steps = 0
+    while n != 1
+        n = if n % 2 == 0 then n / 2 else 3 * n + 1
+        steps += 1
+    end
+    println(steps)
+    mut k = 0
+    while true
+        k += 1
+        if k * k > 50
+            break
+        end
+    end
+    println(k)
+    mut grow = [1, 2, 3]
+    for x in grow
+        push(inout grow, x * 10)
+    end
+    println(grow)
+    for word in split("to be or", " ")
+        for c in chars(word)
+            print("${c}.")
+        end
+    end
+    println("")
+    for _ in 0..2
+        print("tick ")
+    end
+    println("")
+end
+
+fn first_big(xs: List[Int]) -> Int
+    while true
+        for x in xs
+            if x > 10
+                return x
+            end
+        end
+        return -1
+    end
+end
+
+fn find_even(xs: List[Int]) -> Int?
+    let hit = xs |> find(|x| x % 2 == 0)
+    return some hit? * 2
+end
+
+fn pipelines() uses io
+    let xs = [1, 2, 3, 4, 5, 6]
+    let offset = 10
+    println(xs |> filter(|x| x % 2 == 0) |> map(|x| x * x + offset))
+    println(xs |> fold(0, |acc, x| acc * 2 + x))
+    println(xs |> fold("", |acc, x| "${acc}${x}"))
+    println(xs |> any(|x| x > 5))
+    println(xs |> all(|x| x > 5))
+    println(xs |> find(|x| x > 3))
+    println(xs |> find(|x| x > 30))
+    println(["ccc", "a", "bb"] |> sort_by(|s| len(s)))
+    println(["b", "a"] |> sort_by(|s| s) |> reverse())
+    println(xs |> map(|x| xs |> filter(|y| y < x) |> len()))
+    println([[1, 2], [3]] |> map(|ys| ys |> sum()) |> sum())
+    println([Item(name: "z", qty: 1, tags: []), Item(name: "y", qty: 2, tags: [])] |> map(|it| it.name) |> join("+"))
+    println("a b" |> split(" ") |> len())
+    println(find_even([1, 3, 6]))
+    println(find_even([1, 3]))
+    println(xs |> fold([0], |acc, x| if x > 4 then concat(acc, [x]) else acc))
+end
+
+fn checked_div(a: Int, b: Int) -> Int ! Str
+    intent "Division that reports a zero divisor"
+    require b != 0 else "division by zero"
+    ensure result * b + a % b == a
+
+    return ok a / b
+end
+
+fn add_all(inout total: Int, xs: List[Int]) -> Int
+    ensure total == old(total) + sum(xs)
+    ensure result == len(xs)
+
+    for x in xs
+        total += x
+    end
+    return len(xs)
+end
+
+fn main() uses io
+    println(eval(Expr.Add(Expr.Num(2), Expr.Neg(Expr.Num(5)))))
+    println(eval(Expr.Call("sum", [Expr.Num(1), Expr.Num(2)])))
+    println(eval(Expr.Add(Expr.Num(1), Expr.Call("boom", []))))
+    let root = insert_tree(some insert_tree(some insert_tree(none, 5), 2), 8)
+    println(walk(some root))
+    println(root)
+    for n in [0, -1, 1, -9, 500, 7]
+        print(classify(n) + "; ")
+    end
+    println("")
+    println(greet("ada") + greet("") + greet("Bo"))
+    println(both(true, true) + both(true, false) * 10 + both(false, true) * 100)
+    mutate()
+    loops()
+    println(first_big([1, 50, 60]) + first_big([]))
+    pipelines()
+    println(checked_div(7, 2))
+    println(checked_div(7, 0))
+    mut total = 1
+    println(add_all(inout total, [1, 2, 3]))
+    println(total)
+end
+
+test "expressions evaluate"
+    assert_eq(eval(Expr.Num(3)), ok 3)
+    assert is_err(eval(Expr.Call("nope", [])))
+end

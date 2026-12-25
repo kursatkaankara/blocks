@@ -1,29 +1,23 @@
-use std::env;
-use std::fs;
-use std::process::Command;
+mod common;
 
-use blocks_lang::agent::{
-    apply_transactional_patch, audit_program, build_semantic_map_human, inspect_block_slice,
-    PatchFailure,
-};
+use std::path::Path;
+
+use blocks_lang::agent::{audit, inspect, map_human};
 use blocks_lang::checker::check_program;
-use blocks_lang::codegen_rust::compile_native_binary;
 use blocks_lang::fmt::{format_program, semantic_hash_item};
-use blocks_lang::interp::{Interpreter, VmConfig};
 use blocks_lang::parser::parse_program;
+use blocks_lang::patch::{plan, PatchOutcome, PatchRequest};
+use blocks_lang::verify::VerifyOptions;
 
-fn run_vm(src: &str) -> Result<String, String> {
-    let prog = parse_program(src).map_err(|ds| ds[0].message.clone())?;
-    check_program(&prog).map_err(|ds| format!("{}: {}", ds[0].code, ds[0].message))?;
-    let mut vm = Interpreter::new(
-        &prog,
-        VmConfig {
-            capture_output: true,
-            ..VmConfig::default()
-        },
-    )?;
-    vm.run_main()?;
-    Ok(vm.stdout_buf)
+use common::{compile, module, run_vm, Native};
+
+fn patch(src: &str, target: &str, snippet: &str) -> PatchOutcome {
+    let request = PatchRequest {
+        target: Some(target),
+        snippet: Some(snippet),
+        ..PatchRequest::default()
+    };
+    plan(Path::new("bank.blk"), src, &request, VerifyOptions::default())
 }
 
 fn expect_check_error(src: &str, expected_code: &str) {
@@ -216,14 +210,9 @@ end
 
     let vm_out = run_vm(src).expect("VM run succeeded");
 
-    let prog = parse_program(src).unwrap();
-    let checked = check_program(&prog).unwrap();
-    let bin_path = env::temp_dir().join(format!("blocks_parity_test_{}", std::process::id()));
-    compile_native_binary(&prog, &checked, &bin_path, 2).expect("native compilation succeeded");
-    let native_exec = Command::new(&bin_path).output().expect("run native binary");
-    let _ = fs::remove_file(&bin_path);
-    assert!(native_exec.status.success());
-    let native_out = String::from_utf8_lossy(&native_exec.stdout).to_string();
+    let (prog, checked) = compile(src).unwrap();
+    let (code, native_out, _) = Native::build(&prog, &checked).run(&[]);
+    assert_eq!(code, 0);
 
     assert_eq!(vm_out, native_out);
 }
@@ -268,13 +257,12 @@ end
         "semantic block hash must ignore comments and whitespace noise"
     );
 
-    let checked = check_program(&p1).unwrap();
-    let map_text = build_semantic_map_human("bank.blk", v1, &p1, &checked);
+    let m = module(v1);
+    let map_text = map_human(&m);
     assert!(map_text.contains("[fn:withdraw"));
-    let slice = inspect_block_slice(&p1, &checked, "fn:withdraw").unwrap();
-    assert_eq!(slice.covering_tests.len(), 1);
-    let audit = audit_program(&p1);
-    assert_eq!(audit.pure_fns, vec!["fn:withdraw".to_string()]);
+    let slice = inspect(&m, "fn:withdraw").unwrap();
+    assert_eq!(slice.tests.len(), 1);
+    assert_eq!(audit(&m).pure_fns, vec!["fn:withdraw".to_string()]);
 
     // 1. Bad AI patch (breaks overdraft logic -> fails `test:withdraw_rules`) MUST roll back!
     let bad_patch = r#"
@@ -282,12 +270,10 @@ fn withdraw(balance: Int, amount: Int) -> Int ! Str
     return ok (balance - amount)
 end
 "#;
-    match apply_transactional_patch(v1, "fn:withdraw", Some(bad_patch)) {
-        Err(PatchFailure::TestFailures(fails)) => {
-            assert!(fails.iter().any(|f| !f.passed && f.name == "withdraw_rules"));
-        }
-        _ => panic!("expected transactional patch rollback due to failing inline test"),
-    }
+    let rejected = patch(v1, "fn:withdraw", bad_patch);
+    assert!(!rejected.report.ok && rejected.new_source.is_none());
+    assert_eq!(rejected.report.stage, "test");
+    assert!(rejected.report.tests.iter().any(|t| !t.passed && t.name == "withdraw_rules"));
 
     // 2. Valid AI patch (adds fee=1 or keeps valid behavior + updates cleanly) commits & formats!
     let good_new_block = r#"
@@ -298,10 +284,12 @@ fn deposit(balance: Int, amount: Int) -> Int ! Str
     return ok balance + amount
 end
 "#;
-    let committed = apply_transactional_patch(v1, "fn:deposit", Some(good_new_block))
-        .expect("valid block insertion should commit");
-    assert_eq!(committed.action, "inserted");
-    assert_eq!(committed.tests.len(), 1);
-    let reparsed = parse_program(&committed.formatted_program).unwrap();
-    assert_eq!(format_program(&reparsed), committed.formatted_program);
+    let committed = patch(v1, "fn:deposit", good_new_block);
+    assert!(committed.report.ok, "{}", committed.report.to_human());
+    assert_eq!(committed.changes[0].action, "inserted");
+    assert_eq!(committed.report.tests.len(), 1);
+    let new_source = committed.new_source.expect("a verified patch has a result");
+    let reparsed = parse_program(&new_source).unwrap();
+    assert!(new_source.contains("# Python-style comment"), "patching must keep comments");
+    assert_eq!(format_program(&reparsed), format_program(&parse_program(&format_program(&reparsed)).unwrap()));
 }

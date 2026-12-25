@@ -1,0 +1,27 @@
+add T_OVERFLOW: integer overflow: 9223372036854775807 + 1 does not fit in `Int`
+sub T_OVERFLOW: integer overflow: -9223372036854775808 - 1 does not fit in `Int`
+mul T_OVERFLOW: integer overflow: 9223372036854775807 * 2 does not fit in `Int`
+div T_DIV_ZERO: division by zero: 1 / 0
+divmin T_OVERFLOW: integer overflow: -9223372036854775808 / -1 does not fit in `Int`
+mod T_DIV_ZERO: division by zero: 1 % 0
+neg T_OVERFLOW: integer overflow: 0 - -9223372036854775808 does not fit in `Int`
+abs T_OVERFLOW: integer overflow: 0 - -9223372036854775808 does not fit in `Int`
+pow T_OVERFLOW: integer overflow: 10 to the power of 19 does not fit in `Int`
+powneg T_RANGE: pow: negative exponent -1 for an `Int` base
+sum T_OVERFLOW: integer overflow: 9223372036854775807 + 1 does not fit in `Int`
+index T_INDEX: index out of bounds: index 3, list length 3
+indexneg T_INDEX: index out of bounds: index -1, list length 3
+set T_INDEX: index out of bounds: index 7, list length 3
+insert T_INDEX: index out of bounds: index 9, list length 3
+remove T_INDEX: index out of bounds: index 3, list length 3
+toint T_RANGE: to_int: 1e30 does not fit in `Int`
+nan T_RANGE: to_int: NaN does not fit in `Int`
+limit T_LIMIT: repeat: a list of 999999999999 elements exceeds the limit of 268435456
+require T_REQUIRE: contract violation [require] in `fn:positive`: `n > 0` is false (n = 0)
+reasoned T_REQUIRE: contract violation [require] in `fn:reasoned`: n must be positive, got -3: `n > 0` is false (n = -3)
+ensure T_ENSURE: contract violation [ensure] in `fn:broken`: `result > n` is false (result = 0, n = 0)
+old T_ENSURE: contract violation [ensure] in `fn:grown`: `n > old(n)` is false (n = 5)
+assert T_ASSERT: assertion failed: wrong size: `len(xs) == want` is false (xs = [1, 2, 3], want = 4)
+assertbool T_ASSERT: assertion failed: `contains(xs, 9)` is false (xs = [1, 2, 3])
+asserteq T_ASSERT: assert_eq failed:
+err T_MAIN_ERR: `main` returned `err`: gave up

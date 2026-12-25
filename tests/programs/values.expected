@@ -1,0 +1,134 @@
+3
+-3
+-1
+13
+20
+9
+50
+2
+1.0
+0.30000000000000004
+1e21
+0.3333333333333333
+-0.0
+inf
+9223372036854775807
+-9223372036854775808
+42
+true
+false
+false
+true
+true
+true
+true
+true
+true
+true
+false
+false
+true
+5
+2.5
+7
+0.5
+1.5
+10
+0.0
+4611686018427387904
+-27
+1
+1.4142135623730951
+4.0
+-2.0
+2.0
+3.0
+-3.0
+3.0
+-3
+1
+1.5false
+ok(42)
+err("cannot parse \"4x\\n\" as Int")
+ok(2500.0)
+err("cannot parse \"nope\" as Float")
+12
+12
+true
+[a b]
+HÉLLO, WÖRLDhéllo, wörld
+true
+true
+true
+some(7)
+none
+HéLLo, wörLd
+["a", "b", "", "c"]
+["a", "ñ", "b"]
+["one", "two"]
+["a", "ñ"]
+x-y
+éll
+Héllo, wörld
+true
+Hé
+some("é")
+none
+some(233)
+none
+some("é")
+none
+quote " slash \ dollar ${x} tab	end
+["quote \" slash \\ dollar \${x} tab\tend", "\u{1}", "\n"]
+nested in 2 side and a,b
+8
+false
+9
+some(3)
+none
+none
+true
+some(2)
+none
+[3, 9]
+[]
+[5, 3, 9, 1, 7]
+[2, 3, 4]
+[]
+["ab", "ab"]
+[[0, 0], [0, 0]]
+[]
+18
+4.0
+[1, 3, 5, 9]
+["a", "b"]
+[-1.0, 0.0, 2.5]
+[false, true]
+[1, 9, 3, 5]
+["ada", "bob"]
+0.0
+#{"a": 1, "b": 2}
+2
+false
+some(1)
+none
+true
+["a", "b"]
+[1, 2]
+#{1: "a", 3: "c"}
+#{false: 0, true: 1}
+#{"x": [1, 2], "y": []}
+#{}
+true
+true
+true
+true
+10
+13
+[some("x"), none]
+[ok(1), err("e")]
+Line(from: Point(x: 0, y: 1), to: Point(x: 2, y: 3), tag: some("t"))
+Line(from: Point(x: 0, y: 1), to: Point(x: 2, y: 3), tag: some("n"))
+Shape.Rect(1.0, 2.0)
+Shape.Empty
+Marker()

@@ -4,13 +4,31 @@ use crate::span::Span;
 #[derive(Debug, Clone, PartialEq)]
 pub enum RawInterpPart {
     Lit(String),
-    ExprSource { code: String, span: Span },
+    /// `${...}` already tokenized in place, so every nested span points at the real source.
+    Expr { tokens: Vec<Token>, span: Span },
+}
+
+/// A source comment kept as trivia so `blocks fmt` / `blocks patch` never lose human notes.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Comment {
+    pub text: String,
+    /// `true` when code precedes the comment on the same line.
+    pub trailing: bool,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct LexOutput {
+    pub tokens: Vec<Token>,
+    pub comments: Vec<Comment>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum TokenKind {
     // Literals & Identifiers
     Int(i64),
+    /// `9223372036854775808`: only valid directly after unary `-` (it is `Int`'s minimum).
+    IntMinMagnitude,
     Float(f64),
     Str(String),
     InterpStr(Vec<RawInterpPart>),
@@ -90,20 +108,113 @@ pub enum TokenKind {
     MinusEq,    // -=
     StarEq,     // *=
     SlashEq,    // /=
+    PercentEq,  // %=
 
     Eof,
 }
 
+const KEYWORDS: &[(&str, TokenKind)] = &[
+    ("module", TokenKind::Module),
+    ("import", TokenKind::Import),
+    ("const", TokenKind::Const),
+    ("type", TokenKind::Type),
+    ("enum", TokenKind::Enum),
+    ("fn", TokenKind::Fn),
+    ("test", TokenKind::Test),
+    ("end", TokenKind::End),
+    ("intent", TokenKind::Intent),
+    ("uses", TokenKind::Uses),
+    ("require", TokenKind::Require),
+    ("ensure", TokenKind::Ensure),
+    ("let", TokenKind::Let),
+    ("mut", TokenKind::Mut),
+    ("inout", TokenKind::Inout),
+    ("if", TokenKind::If),
+    ("then", TokenKind::Then),
+    ("elif", TokenKind::Elif),
+    ("else", TokenKind::Else),
+    ("while", TokenKind::While),
+    ("for", TokenKind::For),
+    ("in", TokenKind::In),
+    ("match", TokenKind::Match),
+    ("case", TokenKind::Case),
+    ("with", TokenKind::With),
+    ("return", TokenKind::Return),
+    ("assert", TokenKind::Assert),
+    ("break", TokenKind::Break),
+    ("continue", TokenKind::Continue),
+    ("true", TokenKind::True),
+    ("false", TokenKind::False),
+    ("none", TokenKind::NoneKw),
+    ("some", TokenKind::SomeKw),
+    ("ok", TokenKind::OkKw),
+    ("err", TokenKind::ErrKw),
+    ("and", TokenKind::And),
+    ("or", TokenKind::Or),
+    ("not", TokenKind::Not),
+];
+
 impl TokenKind {
+    /// Source spelling of a reserved word, if this token is one.
+    pub fn keyword(&self) -> Option<&'static str> {
+        KEYWORDS.iter().find(|(_, k)| k == self).map(|(s, _)| *s)
+    }
+
+    pub fn symbol(&self) -> Option<&'static str> {
+        Some(match self {
+            TokenKind::LParen => "(",
+            TokenKind::RParen => ")",
+            TokenKind::LBracket => "[",
+            TokenKind::RBracket => "]",
+            TokenKind::HashLBrace => "#{",
+            TokenKind::RBrace => "}",
+            TokenKind::Comma => ",",
+            TokenKind::Colon => ":",
+            TokenKind::Dot => ".",
+            TokenKind::DotDot => "..",
+            TokenKind::DotDotEq => "..=",
+            TokenKind::Arrow => "->",
+            TokenKind::FatArrow => "=>",
+            TokenKind::PipeGt => "|>",
+            TokenKind::Pipe => "|",
+            TokenKind::Question => "?",
+            TokenKind::Bang => "!",
+            TokenKind::Eq => "=",
+            TokenKind::EqEq => "==",
+            TokenKind::BangEq => "!=",
+            TokenKind::Lt => "<",
+            TokenKind::Le => "<=",
+            TokenKind::Gt => ">",
+            TokenKind::Ge => ">=",
+            TokenKind::Plus => "+",
+            TokenKind::Minus => "-",
+            TokenKind::Star => "*",
+            TokenKind::Slash => "/",
+            TokenKind::Percent => "%",
+            TokenKind::PlusEq => "+=",
+            TokenKind::MinusEq => "-=",
+            TokenKind::StarEq => "*=",
+            TokenKind::SlashEq => "/=",
+            TokenKind::PercentEq => "%=",
+            _ => return None,
+        })
+    }
+
+    /// Exact spelling of fixed tokens (keywords, operators, punctuation).
+    pub fn spelling(&self) -> &'static str {
+        self.keyword().or_else(|| self.symbol()).unwrap_or("token")
+    }
+
     pub fn describe(&self) -> String {
         match self {
             TokenKind::Int(n) => format!("integer `{n}`"),
+            TokenKind::IntMinMagnitude => "integer `9223372036854775808`".to_string(),
             TokenKind::Float(f) => format!("float `{f}`"),
             TokenKind::Str(s) => format!("string \"{s}\""),
             TokenKind::InterpStr(_) => "interpolated string".to_string(),
             TokenKind::Ident(s) => format!("identifier `{s}`"),
             TokenKind::Eof => "end of file".to_string(),
-            other => format!("`{other:?}`"),
+            other => format!("`{}`", other.spelling()),
         }
     }
 }
@@ -114,9 +225,28 @@ pub struct Token {
     pub span: Span,
 }
 
-pub fn tokenize(source: &str) -> Result<Vec<Token>, Vec<Diagnostic>> {
-    let mut lexer = Lexer::new(source);
-    lexer.lex_all()
+pub fn tokenize(source: &str) -> Result<LexOutput, Vec<Diagnostic>> {
+    tokenize_file(source, 0)
+}
+
+pub fn tokenize_file(source: &str, file: u32) -> Result<LexOutput, Vec<Diagnostic>> {
+    let (out, errors) = lex_recovering(source, file);
+    if errors.is_empty() {
+        Ok(out)
+    } else {
+        Err(errors)
+    }
+}
+
+/// Lexes the whole file even if some characters are invalid; those are skipped and reported.
+pub fn lex_recovering(source: &str, file: u32) -> (LexOutput, Vec<Diagnostic>) {
+    let mut lexer = Lexer::new(source, file);
+    let tokens = lexer.lex_all(source.len());
+    let out = LexOutput {
+        tokens,
+        comments: lexer.comments,
+    };
+    (out, lexer.errors)
 }
 
 struct Lexer<'a> {
@@ -125,19 +255,33 @@ struct Lexer<'a> {
     pos: usize,
     line: usize,
     col: usize,
+    file: u32,
+    /// Line of the most recently produced token (0 = none): tells trailing comments apart.
+    last_code_line: usize,
+    in_interp: bool,
+    comments: Vec<Comment>,
     errors: Vec<Diagnostic>,
 }
 
 impl<'a> Lexer<'a> {
-    fn new(src: &'a str) -> Self {
+    fn new(src: &'a str, file: u32) -> Self {
         Self {
             src,
             bytes: src.as_bytes(),
-            pos: 0,
+            // Skip a UTF-8 byte order mark if an editor added one
+            pos: if src.starts_with('\u{feff}') { 3 } else { 0 },
             line: 1,
             col: 1,
+            file,
+            last_code_line: 0,
+            in_interp: false,
+            comments: Vec::new(),
             errors: Vec::new(),
         }
+    }
+
+    fn span_from(&self, start: usize, line: usize, col: usize) -> Span {
+        Span::new(start, self.pos, line, col).in_file(self.file)
     }
 
     fn peek(&self) -> Option<u8> {
@@ -146,10 +290,6 @@ impl<'a> Lexer<'a> {
 
     fn peek_next(&self) -> Option<u8> {
         self.bytes.get(self.pos + 1).copied()
-    }
-
-    fn peek_at(&self, offset: usize) -> Option<u8> {
-        self.bytes.get(self.pos + offset).copied()
     }
 
     fn advance_char(&mut self) -> Option<char> {
@@ -167,34 +307,81 @@ impl<'a> Lexer<'a> {
         Some(ch)
     }
 
-    fn skip_line_comment(&mut self) {
-        while let Some(b) = self.peek() {
-            if b == b'\n' {
-                break;
-            }
+    /// Consumes a comment through end of line and records it as trivia.
+    fn lex_line_comment(&mut self, marker_len: usize) {
+        let (start, line, col) = (self.pos, self.line, self.col);
+        while self.peek().map_or(false, |b| b != b'\n') {
             self.advance_char();
         }
+        let text = self.src[start + marker_len..self.pos].trim().to_string();
+        self.comments.push(Comment {
+            text,
+            trailing: self.last_code_line == line,
+            span: self.span_from(start, line, col),
+        });
     }
 
-    fn lex_all(&mut self) -> Result<Vec<Token>, Vec<Diagnostic>> {
-        let mut tokens = Vec::new();
+    /// Lexes tokens until byte offset `limit` (end of file, or the closing `}` of an interpolation).
+    fn lex_all(&mut self, limit: usize) -> Vec<Token> {
+        let mut tokens: Vec<Token> = Vec::new();
 
-        while let Some(b) = self.peek() {
+        while let Some(b) = self.peek().filter(|_| self.pos < limit) {
+            if let Some(t) = tokens.last() {
+                self.last_code_line = t.span.line;
+            }
+
             // Skip whitespace
             if b == b' ' || b == b'\t' || b == b'\r' || b == b'\n' {
                 self.advance_char();
                 continue;
             }
 
-            // Comments: `# ...` (except `#{` map literal), `-- ...`, or `// ...`
-            if b == b'#' && self.peek_next() != Some(b'{') {
-                self.skip_line_comment();
+            if self.in_interp && b == b'#' && self.peek_next() != Some(b'{') {
+                let (start, line, col) = (self.pos, self.line, self.col);
+                while self.pos < limit {
+                    self.advance_char();
+                }
+                let span = self.span_from(start, line, col);
+                self.errors.push(
+                    Diagnostic::error("E_LEX_INTERP", "comments are not allowed inside `${...}`", span)
+                        .with_hint("Move the comment outside of the string"),
+                );
                 continue;
             }
-            if (b == b'-' && self.peek_next() == Some(b'-'))
-                || (b == b'/' && self.peek_next() == Some(b'/'))
-            {
-                self.skip_line_comment();
+            // Comments: `# ...` anywhere (except `#{` map literal)
+            if b == b'#' && self.peek_next() != Some(b'{') {
+                self.lex_line_comment(1);
+                continue;
+            }
+            // `// ...` and `-- ...` are comments only on their own line. After code they would silently
+            // swallow Python's floor division (`n // 2`) or a double minus (`a --b`), so they are errors.
+            let slashes = b == b'/' && self.peek_next() == Some(b'/');
+            let dashes = b == b'-' && self.peek_next() == Some(b'-');
+            if slashes || dashes {
+                if self.last_code_line == self.line {
+                    let (start, line, col) = (self.pos, self.line, self.col);
+                    self.advance_char();
+                    self.advance_char();
+                    let span = self.span_from(start, line, col);
+                    let (sym, hint) = if slashes {
+                        ("//", "For integer division write `a / b` (`Int / Int` already truncates); for a trailing comment use `#`")
+                    } else {
+                        ("--", "To subtract a negative write `a - (-b)`, to decrement write `x -= 1`; for a trailing comment use `#`")
+                    };
+                    self.errors.push(
+                        Diagnostic::error(
+                            "E_AMBIGUOUS_COMMENT",
+                            format!("`{sym}` after code is not allowed because it would silently comment out the rest of the line"),
+                            span,
+                        )
+                        .with_hint(hint),
+                    );
+                    while self.peek().map_or(false, |b| b != b'\n') {
+                        self.advance_char();
+                    }
+                } else {
+                    self.lex_line_comment(2);
+                }
                 continue;
             }
 
@@ -212,13 +399,28 @@ impl<'a> Lexer<'a> {
 
             // Numbers
             if b.is_ascii_digit() {
-                tokens.push(self.lex_number(start, line, col));
+                if let Some(tok) = self.lex_number(start, line, col) {
+                    tokens.push(tok);
+                }
                 continue;
             }
 
             // Identifiers & Keywords
             if b.is_ascii_alphabetic() || b == b'_' {
                 tokens.push(self.lex_ident_or_kw(start, line, col));
+                continue;
+            }
+
+            // Operators from other languages: one precise error instead of a confusing cascade
+            if let Some((sym, hint)) = self.foreign_operator() {
+                for _ in 0..sym.len() {
+                    self.advance_char();
+                }
+                let span = self.span_from(start, line, col);
+                self.errors.push(
+                    Diagnostic::error("E_LEX_CHAR", format!("`{sym}` is not a Blocks operator"), span)
+                        .with_hint(hint),
+                );
                 continue;
             }
 
@@ -233,7 +435,14 @@ impl<'a> Lexer<'a> {
                 b',' => TokenKind::Comma,
                 b':' => TokenKind::Colon,
                 b'?' => TokenKind::Question,
-                b'%' => TokenKind::Percent,
+                b'%' => {
+                    if self.peek() == Some(b'=') {
+                        self.advance_char();
+                        TokenKind::PercentEq
+                    } else {
+                        TokenKind::Percent
+                    }
+                }
                 b'#' if self.peek() == Some(b'{') => {
                     self.advance_char();
                     TokenKind::HashLBrace
@@ -331,19 +540,23 @@ impl<'a> Lexer<'a> {
                 }
                 _ => {
                     let bad = &self.src[start..self.pos];
-                    let span = Span::new(start, self.pos, line, col);
+                    let hint = match bad {
+                        ";" => Some("Blocks does not use semicolons `;` — remove `;`"),
+                        "{" => Some("Blocks uses `end` instead of `{ ... }` braces (use `#{` for Map literals)"),
+                        "&" => Some("Use `and` for logical AND, or `inout` for mutable parameter borrowing"),
+                        "'" => Some("Strings use double quotes: \"text\""),
+                        "`" => Some("Strings use double quotes with `${expr}` interpolation: \"n = ${n}\""),
+                        "@" => Some("Blocks has no decorators or attributes — remove `@`"),
+                        _ if bad.chars().all(char::is_alphabetic) => {
+                            Some("Identifiers use ASCII letters, digits, and `_`; any language is fine inside strings and comments")
+                        }
+                        _ => None,
+                    };
+                    let span = self.span_from(start, line, col);
                     let mut diag =
                         Diagnostic::error("E_LEX_CHAR", format!("unexpected character `{bad}`"), span);
-                    if bad == ";" {
-                        diag = diag.with_hint("Blocks does not use semicolons `;` — remove `;`");
-                    } else if bad == "{" {
-                        diag = diag.with_hint(
-                            "Blocks uses `end` instead of `{ ... }` braces (use `#{` for Map literals)",
-                        );
-                    } else if bad == "&" {
-                        diag = diag.with_hint(
-                            "Use `and` for logical AND, or `inout` for mutable parameter borrowing",
-                        );
+                    if let Some(h) = hint {
+                        diag = diag.with_hint(h);
                     }
                     self.errors.push(diag);
                     continue;
@@ -352,20 +565,33 @@ impl<'a> Lexer<'a> {
 
             tokens.push(Token {
                 kind,
-                span: Span::new(start, self.pos, line, col),
+                span: self.span_from(start, line, col),
             });
         }
 
         tokens.push(Token {
             kind: TokenKind::Eof,
-            span: Span::new(self.pos, self.pos, self.line, self.col),
+            span: self.span_from(self.pos, self.line, self.col),
         });
+        tokens
+    }
 
-        if self.errors.is_empty() {
-            Ok(tokens)
-        } else {
-            Err(std::mem::take(&mut self.errors))
-        }
+    fn foreign_operator(&self) -> Option<(&'static str, &'static str)> {
+        const FOREIGN: &[(&str, &str)] = &[
+            ("===", "Use `==` for equality"),
+            ("!==", "Use `!=` for inequality"),
+            ("&&", "Use `and` for logical AND"),
+            ("||", "Use `or` for logical OR"),
+            ("++", "Use `x += 1` to increment"),
+            ("**", "Use `pow(a, b)` with `Float` arguments for exponentiation"),
+            ("<<", "Bit shifts are not supported; multiply by a power of two"),
+            (">>", "Bit shifts are not supported; divide by a power of two"),
+        ];
+        let rest = &self.bytes[self.pos..];
+        FOREIGN
+            .iter()
+            .find(|(sym, _)| rest.starts_with(sym.as_bytes()))
+            .copied()
     }
 
     fn lex_string(&mut self, start: usize, line: usize, col: usize) -> Option<Token> {
@@ -378,7 +604,7 @@ impl<'a> Lexer<'a> {
         loop {
             match self.peek() {
                 None | Some(b'\n') => {
-                    let span = Span::new(start, self.pos, line, col);
+                    let span = self.span_from(start, line, col);
                     self.errors.push(
                         Diagnostic::error("E_LEX_UNTERMINATED_STR", "unterminated string literal", span)
                             .with_hint("Close the string literal with a matching `\"` on the same line"),
@@ -390,6 +616,7 @@ impl<'a> Lexer<'a> {
                     break;
                 }
                 Some(b'\\') => {
+                    let esc = (self.pos, self.line, self.col);
                     self.advance_char();
                     match self.advance_char() {
                         Some('n') => current_lit.push('\n'),
@@ -398,9 +625,15 @@ impl<'a> Lexer<'a> {
                         Some('\\') => current_lit.push('\\'),
                         Some('"') => current_lit.push('"'),
                         Some('$') => current_lit.push('$'),
+                        Some('0') => current_lit.push('\0'),
+                        Some('u') => match self.lex_unicode_escape() {
+                            Some(c) => current_lit.push(c),
+                            None => {
+                                self.push_escape_error(esc, "malformed `\\u{...}` escape".to_string());
+                            }
+                        },
                         Some(other) => {
-                            current_lit.push('\\');
-                            current_lit.push(other);
+                            self.push_escape_error(esc, format!("unknown escape sequence `\\{other}`"));
                         }
                         None => {}
                     }
@@ -412,65 +645,28 @@ impl<'a> Lexer<'a> {
                     }
                     self.advance_char(); // $
                     self.advance_char(); // {
-                    let expr_start = self.pos;
-                    let expr_line = self.line;
-                    let expr_col = self.col;
-                    let mut depth = 1usize;
-                    let mut in_inner_str = false;
-
-                    while let Some(c_byte) = self.peek() {
-                        if in_inner_str {
-                            if c_byte == b'\\' {
-                                self.advance_char();
-                                self.advance_char();
-                                continue;
-                            }
-                            if c_byte == b'"' {
-                                in_inner_str = false;
-                            }
+                    let (expr_start, expr_line, expr_col) = (self.pos, self.line, self.col);
+                    let Some(expr_end) = self.find_interp_end() else {
+                        while self.peek().map_or(false, |b| b != b'\n') {
                             self.advance_char();
-                            continue;
                         }
-                        if c_byte == b'"' {
-                            in_inner_str = true;
-                            self.advance_char();
-                            continue;
-                        }
-                        if c_byte == b'{' {
-                            depth += 1;
-                            self.advance_char();
-                            continue;
-                        }
-                        if c_byte == b'}' {
-                            depth -= 1;
-                            if depth == 0 {
-                                let expr_end = self.pos;
-                                let code = self.src[expr_start..expr_end].to_string();
-                                self.advance_char(); // consume closing `}`
-                                parts.push(RawInterpPart::ExprSource {
-                                    code,
-                                    span: Span::new(expr_start, expr_end, expr_line, expr_col),
-                                });
-                                break;
-                            }
-                            self.advance_char();
-                            continue;
-                        }
-                        self.advance_char();
-                    }
-
-                    if depth != 0 {
-                        let span = Span::new(expr_start, self.pos, expr_line, expr_col);
+                        let span = self.span_from(expr_start, expr_line, expr_col);
                         self.errors.push(
                             Diagnostic::error(
                                 "E_LEX_INTERP",
                                 "unclosed `${...}` interpolation inside string",
                                 span,
                             )
-                            .with_hint("Close the interpolated expression with `}`"),
+                            .with_hint("Close the interpolated expression with `}` (write `\\${` for a literal `${`)"),
                         );
                         return None;
-                    }
+                    };
+                    self.in_interp = true;
+                    let tokens = self.lex_all(expr_end);
+                    self.in_interp = false;
+                    let span = self.span_from(expr_start, expr_line, expr_col);
+                    self.advance_char(); // closing `}`
+                    parts.push(RawInterpPart::Expr { tokens, span });
                 }
                 Some(_) => {
                     if let Some(ch) = self.advance_char() {
@@ -480,7 +676,7 @@ impl<'a> Lexer<'a> {
             }
         }
 
-        let span = Span::new(start, self.pos, line, col);
+        let span = self.span_from(start, line, col);
         if has_interp {
             if !current_lit.is_empty() {
                 parts.push(RawInterpPart::Lit(current_lit));
@@ -497,67 +693,151 @@ impl<'a> Lexer<'a> {
         }
     }
 
-    fn lex_number(&mut self, start: usize, line: usize, col: usize) -> Token {
-        let mut is_float = false;
-        let mut raw = String::new();
+    fn push_escape_error(&mut self, (start, line, col): (usize, usize, usize), msg: String) {
+        let span = self.span_from(start, line, col);
+        self.errors.push(
+            Diagnostic::error("E_LEX_ESCAPE", msg, span).with_hint(
+                "Valid escapes are `\\n`, `\\r`, `\\t`, `\\0`, `\\\\`, `\\\"`, `\\$`, and `\\u{1F600}`; write `\\\\` for a literal backslash",
+            ),
+        );
+    }
 
-        while let Some(b) = self.peek() {
-            if b.is_ascii_digit() {
-                raw.push(b as char);
-                self.advance_char();
-            } else if b == b'_' {
-                self.advance_char();
-            } else {
-                break;
-            }
+    /// Parses `{HEX}` after `\u`.
+    fn lex_unicode_escape(&mut self) -> Option<char> {
+        if self.peek() != Some(b'{') {
+            return None;
         }
-
-        // Check fractional part (avoid consuming `..` range operator as decimal point!)
-        if self.peek() == Some(b'.')
-            && self.peek_next() != Some(b'.')
-            && self.peek_at(1).map_or(false, |d| d.is_ascii_digit())
-        {
-            is_float = true;
-            raw.push('.');
+        self.advance_char();
+        let start = self.pos;
+        while self.peek().map_or(false, |b| b.is_ascii_hexdigit()) {
             self.advance_char();
-            while let Some(b) = self.peek() {
-                if b.is_ascii_digit() {
-                    raw.push(b as char);
-                    self.advance_char();
-                } else if b == b'_' {
-                    self.advance_char();
-                } else {
-                    break;
-                }
-            }
         }
+        let code = u32::from_str_radix(&self.src[start..self.pos], 16).ok()?;
+        if self.peek() != Some(b'}') {
+            return None;
+        }
+        self.advance_char();
+        char::from_u32(code)
+    }
 
-        let span = Span::new(start, self.pos, line, col);
-        if is_float {
-            let val = raw.parse::<f64>().unwrap_or(0.0);
-            Token {
-                kind: TokenKind::Float(val),
-                span,
-            }
-        } else {
-            match raw.parse::<i64>() {
-                Ok(val) => Token {
-                    kind: TokenKind::Int(val),
-                    span,
-                },
-                Err(_) => {
-                    self.errors.push(Diagnostic::error(
-                        "E_LEX_INT_OVERFLOW",
-                        format!("integer literal `{raw}` overflows 64-bit signed Int"),
-                        span,
-                    ));
-                    Token {
-                        kind: TokenKind::Int(0),
-                        span,
+    /// Byte offset of the `}` closing the interpolation that starts at `self.pos` (same line only).
+    fn find_interp_end(&self) -> Option<usize> {
+        let mut depth = 1usize;
+        let mut in_str = false;
+        let mut i = self.pos;
+        while let Some(&b) = self.bytes.get(i) {
+            match b {
+                b'\n' => return None,
+                b'\\' if in_str => i += 1,
+                b'"' => in_str = !in_str,
+                b'{' if !in_str => depth += 1,
+                b'}' if !in_str => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some(i);
                     }
                 }
+                _ => {}
+            }
+            i += 1;
+        }
+        None
+    }
+
+    fn eat_digits(&mut self, raw: &mut String, radix: u32) {
+        while let Some(b) = self.peek() {
+            if (b as char).is_digit(radix) {
+                raw.push(b as char);
+            } else if b != b'_' {
+                break;
+            }
+            self.advance_char();
+        }
+    }
+
+    fn lex_number(&mut self, start: usize, line: usize, col: usize) -> Option<Token> {
+        let mut is_float = false;
+        let mut raw = String::new();
+        let radix = match (self.peek(), self.peek_next()) {
+            (Some(b'0'), Some(b'x')) => 16,
+            (Some(b'0'), Some(b'b')) => 2,
+            _ => 10,
+        };
+
+        if radix != 10 {
+            self.advance_char();
+            self.advance_char();
+            self.eat_digits(&mut raw, radix);
+        } else {
+            self.eat_digits(&mut raw, 10);
+            // Fractional part (never consumes the `..` range operator)
+            if self.peek() == Some(b'.') && self.peek_next().map_or(false, |d| d.is_ascii_digit()) {
+                is_float = true;
+                raw.push('.');
+                self.advance_char();
+                self.eat_digits(&mut raw, 10);
+            }
+            // Exponent: `1e9`, `2.5e-3`
+            if matches!(self.peek(), Some(b'e' | b'E')) {
+                let sign = matches!(self.peek_next(), Some(b'+' | b'-')) as usize;
+                if self.bytes.get(self.pos + 1 + sign).map_or(false, |d| d.is_ascii_digit()) {
+                    is_float = true;
+                    raw.push('e');
+                    self.advance_char();
+                    if sign == 1 {
+                        raw.push(self.peek().unwrap_or(b'+') as char);
+                        self.advance_char();
+                    }
+                    self.eat_digits(&mut raw, 10);
+                }
             }
         }
+
+        // `10px`, `1i64`, `0x`: never silently split a literal into two tokens
+        let bad_suffix = self.peek().map_or(false, |b| b.is_ascii_alphanumeric());
+        if raw.is_empty() || bad_suffix {
+            while self.peek().map_or(false, |b| b.is_ascii_alphanumeric() || b == b'_') {
+                self.advance_char();
+            }
+            let span = self.span_from(start, line, col);
+            let text = &self.src[start..self.pos];
+            self.errors.push(
+                Diagnostic::error("E_LEX_NUMBER", format!("invalid numeric literal `{text}`"), span)
+                    .with_hint("Write integers as `42`, `1_000`, `0xFF`, `0b101` and floats as `3.5`, `1e-9` without type suffixes"),
+            );
+            return None;
+        }
+
+        let span = self.span_from(start, line, col);
+        let kind = if is_float {
+            let val = raw.parse::<f64>().unwrap_or(f64::INFINITY);
+            if !val.is_finite() {
+                self.errors.push(Diagnostic::error(
+                    "E_LEX_FLOAT_OVERFLOW",
+                    format!("float literal `{raw}` is out of range for 64-bit Float"),
+                    span,
+                ));
+            }
+            TokenKind::Float(val)
+        } else if radix == 10 && raw.trim_start_matches('0') == "9223372036854775808" {
+            TokenKind::IntMinMagnitude
+        } else {
+            match i64::from_str_radix(&raw, radix) {
+                Ok(val) => TokenKind::Int(val),
+                Err(_) => {
+                    self.errors.push(
+                        Diagnostic::error(
+                            "E_LEX_INT_OVERFLOW",
+                            format!("integer literal `{raw}` overflows 64-bit signed Int"),
+                            span,
+                        )
+                        .with_hint("`Int` ranges from -9223372036854775808 to 9223372036854775807"),
+                    );
+                    TokenKind::Int(0)
+                }
+            }
+        };
+        Some(Token { kind, span })
     }
 
     fn lex_ident_or_kw(&mut self, start: usize, line: usize, col: usize) -> Token {
@@ -569,50 +849,14 @@ impl<'a> Lexer<'a> {
             }
         }
         let text = &self.src[start..self.pos];
-        let kind = match text {
-            "module" => TokenKind::Module,
-            "import" => TokenKind::Import,
-            "const" => TokenKind::Const,
-            "type" => TokenKind::Type,
-            "enum" => TokenKind::Enum,
-            "fn" => TokenKind::Fn,
-            "test" => TokenKind::Test,
-            "end" => TokenKind::End,
-            "intent" => TokenKind::Intent,
-            "uses" => TokenKind::Uses,
-            "require" => TokenKind::Require,
-            "ensure" => TokenKind::Ensure,
-            "let" => TokenKind::Let,
-            "mut" => TokenKind::Mut,
-            "inout" => TokenKind::Inout,
-            "if" => TokenKind::If,
-            "then" => TokenKind::Then,
-            "elif" => TokenKind::Elif,
-            "else" => TokenKind::Else,
-            "while" => TokenKind::While,
-            "for" => TokenKind::For,
-            "in" => TokenKind::In,
-            "match" => TokenKind::Match,
-            "case" => TokenKind::Case,
-            "with" => TokenKind::With,
-            "return" => TokenKind::Return,
-            "assert" => TokenKind::Assert,
-            "break" => TokenKind::Break,
-            "continue" => TokenKind::Continue,
-            "true" => TokenKind::True,
-            "false" => TokenKind::False,
-            "none" => TokenKind::NoneKw,
-            "some" => TokenKind::SomeKw,
-            "ok" => TokenKind::OkKw,
-            "err" => TokenKind::ErrKw,
-            "and" => TokenKind::And,
-            "or" => TokenKind::Or,
-            "not" => TokenKind::Not,
-            _ => TokenKind::Ident(text.to_string()),
-        };
+        let kind = KEYWORDS
+            .iter()
+            .find(|(kw, _)| *kw == text)
+            .map(|(_, k)| k.clone())
+            .unwrap_or_else(|| TokenKind::Ident(text.to_string()));
         Token {
             kind,
-            span: Span::new(start, self.pos, line, col),
+            span: self.span_from(start, line, col),
         }
     }
 }

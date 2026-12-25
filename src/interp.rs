@@ -1,28 +1,41 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{BufRead, Write};
+use std::rc::Rc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use crate::ast::*;
+use crate::checker::{CheckedProgram, Ty};
+use crate::diag::Diagnostic;
+use crate::fmt::{format_expr_flat, quote_str};
+use crate::span::{Span, SpanKey};
+
+/// Largest list `repeat` / `range` may build; beyond that the program is almost certainly wrong.
+pub const MAX_LIST_LEN: i64 = 1 << 28;
+const DEFAULT_TEST_FUEL: u64 = 50_000_000;
+const MAX_CALL_DEPTH: usize = 10_000;
+const VM_STACK_BYTES: usize = 1 << 30;
+
+// ---- Values ----
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub enum MapKey {
     Int(i64),
     Bool(bool),
-    Str(String),
+    Str(Rc<String>),
 }
 
 impl MapKey {
-    fn from_val(v: &Value) -> Result<Self, String> {
+    fn from_val(v: Value) -> Self {
         match v {
-            Value::Int(i) => Ok(MapKey::Int(*i)),
-            Value::Bool(b) => Ok(MapKey::Bool(*b)),
-            Value::Str(s) => Ok(MapKey::Str(s.clone())),
-            other => Err(format!("invalid Map key: {}", other.display())),
+            Value::Int(i) => MapKey::Int(i),
+            Value::Bool(b) => MapKey::Bool(b),
+            Value::Str(s) => MapKey::Str(s),
+            other => unreachable!("checker admits only Str/Int/Bool keys, got {}", other.display()),
         }
     }
 
-    fn to_val(&self) -> Value {
+    fn to_val<'a>(&self) -> Value<'a> {
         match self {
             MapKey::Int(i) => Value::Int(*i),
             MapKey::Bool(b) => Value::Bool(*b),
@@ -31,40 +44,79 @@ impl MapKey {
     }
 }
 
+/// Runtime value. Heap data is reference-counted and copied only when a shared value is mutated,
+/// which gives value semantics without paying for copies.
 #[derive(Debug, Clone, PartialEq)]
-pub enum Value {
+pub enum Value<'a> {
     Unit,
     Int(i64),
     Float(f64),
     Bool(bool),
-    Str(String),
-    List(Vec<Value>),
-    Map(BTreeMap<MapKey, Value>),
-    Option(Option<Box<Value>>),
-    Result(Result<Box<Value>, Box<Value>>),
-    Struct {
-        type_name: String,
-        fields: BTreeMap<String, Value>,
-    },
-    Enum {
-        enum_name: String,
-        variant: String,
-        payload: Vec<Value>,
-    },
+    Str(Rc<String>),
+    List(Rc<Vec<Value<'a>>>),
+    Map(Rc<BTreeMap<MapKey, Value<'a>>>),
+    Option(Option<Rc<Value<'a>>>),
+    Result(Result<Rc<Value<'a>>, Rc<Value<'a>>>),
+    /// Fields in declaration order.
+    Struct(Rc<StructVal<'a>>),
+    Enum(Rc<EnumVal<'a>>),
 }
 
-impl Value {
+#[derive(Debug, Clone, PartialEq)]
+pub struct StructVal<'a> {
+    pub name: &'a str,
+    pub fields: Vec<(&'a str, Value<'a>)>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct EnumVal<'a> {
+    pub name: &'a str,
+    pub variant: &'a str,
+    pub payload: Vec<Value<'a>>,
+}
+
+impl<'a> Value<'a> {
+    pub fn str(s: impl Into<String>) -> Self {
+        Value::Str(Rc::new(s.into()))
+    }
+
+    pub fn list(xs: Vec<Value<'a>>) -> Self {
+        Value::List(Rc::new(xs))
+    }
+
+    pub fn some(v: Value<'a>) -> Self {
+        Value::Option(Some(Rc::new(v)))
+    }
+
+    pub fn ok(v: Value<'a>) -> Self {
+        Value::Result(Ok(Rc::new(v)))
+    }
+
+    pub fn err(v: Value<'a>) -> Self {
+        Value::Result(Err(Rc::new(v)))
+    }
+
+    /// Text produced by `"${v}"`, `to_str(v)` and `print(v)`.
     pub fn display(&self) -> String {
+        match self {
+            Value::Str(s) => s.to_string(),
+            other => other.debug_repr(),
+        }
+    }
+
+    /// Text of a value nested in another value: strings are quoted.
+    pub fn debug_repr(&self) -> String {
+        let list = |vs: &[Value]| {
+            let parts: Vec<String> = vs.iter().map(|v| v.debug_repr()).collect();
+            parts.join(", ")
+        };
         match self {
             Value::Unit => "()".to_string(),
             Value::Int(i) => i.to_string(),
-            Value::Float(f) => format!("{f}"),
-            Value::Bool(b) => if *b { "true" } else { "false" }.to_string(),
-            Value::Str(s) => s.clone(),
-            Value::List(xs) => {
-                let inner: Vec<String> = xs.iter().map(|v| v.debug_repr()).collect();
-                format!("[{}]", inner.join(", "))
-            }
+            Value::Float(f) => format!("{f:?}"),
+            Value::Bool(b) => b.to_string(),
+            Value::Str(s) => quote_str(s),
+            Value::List(xs) => format!("[{}]", list(xs)),
             Value::Map(m) => {
                 let inner: Vec<String> = m
                     .iter()
@@ -76,41 +128,104 @@ impl Value {
             Value::Option(None) => "none".to_string(),
             Value::Result(Ok(v)) => format!("ok({})", v.debug_repr()),
             Value::Result(Err(e)) => format!("err({})", e.debug_repr()),
-            Value::Struct { type_name, fields } => {
-                let fs: Vec<String> = fields
+            Value::Struct(s) => {
+                let fs: Vec<String> = s
+                    .fields
                     .iter()
                     .map(|(k, v)| format!("{k}: {}", v.debug_repr()))
                     .collect();
-                format!("{type_name}({})", fs.join(", "))
+                format!("{}({})", s.name, fs.join(", "))
             }
-            Value::Enum {
-                enum_name,
-                variant,
-                payload,
-            } => {
-                if payload.is_empty() {
-                    format!("{enum_name}.{variant}")
-                } else {
-                    let ps: Vec<String> = payload.iter().map(|v| v.debug_repr()).collect();
-                    format!("{enum_name}.{variant}({})", ps.join(", "))
-                }
-            }
+            Value::Enum(e) if e.payload.is_empty() => format!("{}.{}", e.name, e.variant),
+            Value::Enum(e) => format!("{}.{}({})", e.name, e.variant, list(&e.payload)),
         }
     }
 
-    pub fn debug_repr(&self) -> String {
-        match self {
-            Value::Str(s) => format!("\"{s}\""),
-            other => other.display(),
-        }
+    /// `debug_repr` doubles as valid Blocks source (`some(x)`, `ok(x)` parse as `some x`, `ok x`).
+    pub fn to_source(&self) -> String {
+        self.debug_repr()
     }
 }
+
+fn clip(s: String, max: usize) -> String {
+    if s.chars().count() <= max {
+        return s;
+    }
+    let cut: String = s.chars().take(max.saturating_sub(3)).collect();
+    format!("{cut}...")
+}
+
+// ---- Traps ----
+
+#[derive(Debug, Clone)]
+pub struct TraceFrame {
+    /// The call as Blocks source, e.g. `average([])`.
+    pub call: String,
+    /// Where the call was made.
+    pub span: Span,
+}
+
+/// A runtime failure, described precisely enough to repair the program without re-running it.
+#[derive(Debug, Clone)]
+pub struct Trap {
+    pub code: &'static str,
+    pub message: String,
+    pub span: Span,
+    /// Block that was executing.
+    pub block_id: String,
+    pub hint: Option<String>,
+    /// Active calls, innermost first.
+    pub trace: Vec<TraceFrame>,
+    /// Call depth at which the trap happened (1 = the function called from outside the VM).
+    pub depth: usize,
+}
+
+impl Trap {
+    pub fn to_diagnostic(&self) -> Diagnostic {
+        let mut d = Diagnostic::error(self.code, self.full_message(), self.span);
+        d.block_id = Some(self.block_id.clone()).filter(|b| !b.is_empty());
+        d.fix_hint = self.hint.clone();
+        d
+    }
+
+    /// Message plus the chain of calls that led to it.
+    pub fn full_message(&self) -> String {
+        let mut out = self.message.clone();
+        for f in self.trace.iter().take(6) {
+            let at = if f.span.is_synthetic() {
+                String::new()
+            } else {
+                format!(" called at line {}", f.span.line)
+            };
+            out.push_str(&format!("\n  in `{}`{at}", f.call));
+        }
+        if self.trace.len() > 6 {
+            out.push_str(&format!("\n  ... {} more calls", self.trace.len() - 6));
+        }
+        out
+    }
+}
+
+enum Ctl<'a> {
+    Return(Value<'a>),
+    Break,
+    Continue,
+    Trap(Box<Trap>),
+}
+
+type R<'a, T = Value<'a>> = Result<T, Ctl<'a>>;
+
+// ---- Configuration & results ----
 
 #[derive(Debug, Clone)]
 pub struct VmConfig {
     pub capture_output: bool,
     pub denied_caps: BTreeSet<Capability>,
     pub cli_args: Vec<String>,
+    /// Maximum number of evaluation steps (`None` = unlimited).
+    pub fuel: Option<u64>,
+    /// Fixed random seed (`None` = seeded from the clock).
+    pub seed: Option<u64>,
 }
 
 impl Default for VmConfig {
@@ -119,6 +234,20 @@ impl Default for VmConfig {
             capture_output: false,
             denied_caps: BTreeSet::new(),
             cli_args: Vec::new(),
+            fuel: None,
+            seed: None,
+        }
+    }
+}
+
+impl VmConfig {
+    /// Deterministic, bounded settings used for tests and fuzzing.
+    pub fn sandboxed() -> Self {
+        Self {
+            capture_output: true,
+            fuel: Some(DEFAULT_TEST_FUEL),
+            seed: Some(0x5eed_b10c),
+            ..Self::default()
         }
     }
 }
@@ -128,356 +257,758 @@ pub struct TestOutcome {
     pub name: String,
     pub passed: bool,
     pub duration_us: u128,
-    pub error: Option<String>,
+    pub error: Option<Trap>,
     pub output: String,
 }
 
-enum Flow {
-    Next(Value),
-    Return(Value),
-    Break,
-    Continue,
-    Trap(String),
+/// Source positions (file, byte offset) of statements and branches that were executed.
+#[derive(Debug, Clone, Default)]
+pub struct Coverage {
+    hits: Vec<Vec<bool>>,
+}
+
+impl Coverage {
+    #[inline]
+    fn mark(&mut self, span: Span) {
+        let f = span.file as usize;
+        if f >= self.hits.len() {
+            self.hits.resize(f + 1, Vec::new());
+        }
+        let file = &mut self.hits[f];
+        if span.start >= file.len() {
+            file.resize((span.start + 1).next_power_of_two(), false);
+        }
+        file[span.start] = true;
+    }
+
+    pub fn is_hit(&self, span: Span) -> bool {
+        self.hits
+            .get(span.file as usize)
+            .and_then(|f| f.get(span.start))
+            .copied()
+            .unwrap_or(false)
+    }
+
+    pub fn merge(&mut self, other: &Coverage) {
+        if self.hits.len() < other.hits.len() {
+            self.hits.resize(other.hits.len(), Vec::new());
+        }
+        for (mine, theirs) in self.hits.iter_mut().zip(&other.hits) {
+            if mine.len() < theirs.len() {
+                mine.resize(theirs.len(), false);
+            }
+            for (m, t) in mine.iter_mut().zip(theirs) {
+                *m |= t;
+            }
+        }
+    }
+}
+
+/// Every statement and inline branch of a function body: the units of coverage.
+pub fn coverage_points(f: &FnDecl) -> Vec<Span> {
+    let mut points = Vec::new();
+    walk_nested_stmts(&f.body, &mut |s| points.push(s.span()));
+    walk_stmts(&f.body, &mut |e| {
+        if let ExprKind::IfExpr {
+            then_expr,
+            else_expr,
+            ..
+        } = &e.kind
+        {
+            points.push(then_expr.span);
+            points.push(else_expr.span);
+        }
+    });
+    points.sort_by_key(|s| s.key());
+    points.dedup_by_key(|s| (s.file, s.start));
+    points
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct TestRun {
+    pub outcomes: Vec<TestOutcome>,
+    pub coverage: Coverage,
+}
+
+/// Runs `f` on a thread with a stack large enough for deep recursion in user programs.
+pub fn on_big_stack<T: Send>(f: impl FnOnce() -> T + Send) -> T {
+    std::thread::scope(|s| {
+        let worker = std::thread::Builder::new()
+            .stack_size(VM_STACK_BYTES)
+            .spawn_scoped(s, f)
+            .expect("failed to start the evaluation thread");
+        match worker.join() {
+            Ok(v) => v,
+            Err(p) => std::panic::resume_unwind(p),
+        }
+    })
+}
+
+/// Runs every `test` block accepted by `select`, each in a fresh deterministic VM.
+pub fn run_tests(
+    prog: &Program,
+    checked: &CheckedProgram,
+    select: &(dyn Fn(&TestDecl) -> bool + Sync),
+) -> TestRun {
+    on_big_stack(|| {
+        let mut run = TestRun::default();
+        for item in &prog.items {
+            let Item::Test(t) = item else { continue };
+            if !select(t) {
+                continue;
+            }
+            let mut vm = Interpreter::new(prog, checked, VmConfig::sandboxed());
+            let t0 = Instant::now();
+            let result = vm.run_test(t);
+            run.outcomes.push(TestOutcome {
+                name: t.name.clone(),
+                passed: result.is_ok(),
+                duration_us: t0.elapsed().as_micros(),
+                error: result.err(),
+                output: std::mem::take(&mut vm.output),
+            });
+            run.coverage.merge(&vm.coverage);
+        }
+        run
+    })
+}
+
+// ---- Interpreter ----
+
+struct FnInfo<'a> {
+    decl: &'a FnDecl,
+    /// `old(...)` arguments used by the `ensure` clauses.
+    olds: Vec<&'a Expr>,
+}
+
+enum Step<'a> {
+    Field(&'a str),
+    Index(i64, Span),
 }
 
 pub struct Interpreter<'a> {
-    fns: HashMap<String, &'a FnDecl>,
-    enums: HashMap<String, &'a EnumDecl>,
-    consts: HashMap<String, Value>,
+    checked: &'a CheckedProgram,
+    fns: HashMap<&'a str, Rc<FnInfo<'a>>>,
+    types: HashMap<&'a str, &'a TypeDecl>,
+    enums: HashMap<&'a str, &'a EnumDecl>,
+    const_decls: HashMap<&'a str, &'a ConstDecl>,
+    consts: HashMap<&'a str, Value<'a>>,
     config: VmConfig,
-    pub stdout_buf: String,
+    /// Captured `print` output (only with `capture_output`).
+    pub output: String,
+    pub coverage: Coverage,
     rng_state: u64,
     start_instant: Instant,
+
+    /// All live variables; the current function sees those from `base` upwards.
+    stack: Vec<(&'a str, Value<'a>)>,
+    base: usize,
+    depth: usize,
+    fuel_left: u64,
+    block: String,
+    olds: Vec<(SpanKey, Value<'a>)>,
 }
 
 impl<'a> Interpreter<'a> {
-    pub fn new(prog: &'a Program, config: VmConfig) -> Result<Self, String> {
-        let mut fns = HashMap::new();
-        let mut enums = HashMap::new();
+    /// `checked` must be the result of checking `prog`; the VM relies on its guarantees.
+    pub fn new(prog: &'a Program, checked: &'a CheckedProgram, config: VmConfig) -> Self {
+        let seed = config.seed.unwrap_or_else(|| {
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos() as u64)
+                .unwrap_or(0x9e3779b97f4a7c15)
+                ^ 0x517cc1b727220a95
+        });
+        let mut vm = Self {
+            checked,
+            fns: HashMap::new(),
+            types: HashMap::new(),
+            enums: HashMap::new(),
+            const_decls: HashMap::new(),
+            consts: HashMap::new(),
+            fuel_left: config.fuel.unwrap_or(u64::MAX),
+            config,
+            output: String::new(),
+            coverage: Coverage::default(),
+            rng_state: seed.max(1),
+            start_instant: Instant::now(),
+            stack: Vec::new(),
+            base: 0,
+            depth: 0,
+            block: String::new(),
+            olds: Vec::new(),
+        };
         for item in &prog.items {
             match item {
                 Item::Fn(f) => {
-                    fns.insert(f.name.clone(), f);
+                    let mut olds = Vec::new();
+                    for ens in &f.ensures {
+                        walk_expr(&ens.cond, &mut |e| {
+                            if let ExprKind::Call { callee, args } = &e.kind {
+                                if callee == "old" && args.len() == 1 {
+                                    olds.push(&args[0].expr);
+                                }
+                            }
+                        });
+                    }
+                    vm.fns.insert(&f.name, Rc::new(FnInfo { decl: f, olds }));
+                }
+                Item::Type(t) => {
+                    vm.types.insert(&t.name, t);
                 }
                 Item::Enum(e) => {
-                    enums.insert(e.name.clone(), e);
+                    vm.enums.insert(&e.name, e);
                 }
-                _ => {}
+                Item::Const(c) => {
+                    vm.const_decls.insert(&c.name, c);
+                }
+                Item::Test(_) => {}
             }
         }
+        vm
+    }
 
-        let seed = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos() as u64)
-            .unwrap_or(0x9e3779b97f4a7c15)
-            ^ 0x517cc1b727220a95;
+    /// Resets the step budget (each fuzz case gets its own).
+    pub fn refuel(&mut self, fuel: u64) {
+        self.fuel_left = fuel;
+    }
 
-        let mut vm = Self {
-            fns,
-            enums,
-            consts: HashMap::new(),
-            config,
-            stdout_buf: String::new(),
-            rng_state: if seed == 0 { 1 } else { seed },
-            start_instant: Instant::now(),
+    /// Steps spent since `refuel(budget)`.
+    pub fn fuel_used(&self, budget: u64) -> u64 {
+        budget - self.fuel_left.min(budget)
+    }
+
+    pub fn run_main(&mut self) -> Result<(), Trap> {
+        if !self.fns.contains_key("main") {
+            return Err(Trap {
+                code: "T_NO_MAIN",
+                message: "this file has no `fn main()`".to_string(),
+                span: Span::default(),
+                block_id: String::new(),
+                hint: Some("Add `fn main() uses io ... end`, or run its tests with `blocks test`".to_string()),
+                trace: Vec::new(),
+                depth: 0,
+            });
+        }
+        match self.call_named("main", Vec::new())? {
+            Value::Result(Err(e)) => Err(Trap {
+                code: "T_MAIN_ERR",
+                message: format!("`main` returned `err`: {}", e.display()),
+                span: Span::default(),
+                block_id: "fn:main".to_string(),
+                hint: None,
+                trace: Vec::new(),
+                depth: 1,
+            }),
+            _ => Ok(()),
+        }
+    }
+
+    pub fn run_test(&mut self, t: &'a TestDecl) -> Result<(), Trap> {
+        self.block = format!("test:{}", t.name);
+        self.reset_stack();
+        match self.exec_block(&t.body) {
+            Err(Ctl::Trap(trap)) => Err(*trap),
+            _ => Ok(()),
+        }
+    }
+
+    /// Calls a user function from outside the VM (entry point of the fuzzer).
+    pub fn call_named(&mut self, name: &str, args: Vec<Value<'a>>) -> Result<Value<'a>, Trap> {
+        self.reset_stack();
+        self.block.clear();
+        let info = match self.fns.get(name) {
+            Some(f) => f.clone(),
+            None => unreachable!("unknown function `{name}`"),
         };
+        match self.call_fn(&info, args, Span::default()) {
+            Ok((v, _)) => Ok(v),
+            Err(Ctl::Trap(t)) => Err(*t),
+            Err(_) => Ok(Value::Unit),
+        }
+    }
 
-        let mut env = Vec::new();
-        for item in &prog.items {
-            if let Item::Const(c) = item {
-                let val = vm.eval_expr(&c.value, &mut env)?;
-                vm.consts.insert(c.name.clone(), val);
+    fn reset_stack(&mut self) {
+        self.stack.clear();
+        self.base = 0;
+        self.depth = 0;
+        self.olds.clear();
+    }
+
+    // ---- Failures & budgets ----
+
+    fn trap(&self, code: &'static str, msg: impl Into<String>, span: Span) -> Ctl<'a> {
+        self.trap_hint(code, msg, span, None)
+    }
+
+    #[cold]
+    fn trap_hint(
+        &self,
+        code: &'static str,
+        msg: impl Into<String>,
+        span: Span,
+        hint: Option<String>,
+    ) -> Ctl<'a> {
+        Ctl::Trap(Box::new(Trap {
+            code,
+            message: msg.into(),
+            span,
+            block_id: self.block.clone(),
+            hint,
+            trace: Vec::new(),
+            depth: self.depth,
+        }))
+    }
+
+    #[inline]
+    fn charge(&mut self, steps: u64, span: Span) -> R<'a, ()> {
+        if self.fuel_left >= steps {
+            if self.config.fuel.is_some() {
+                self.fuel_left -= steps;
             }
+            return Ok(());
         }
-        Ok(vm)
+        Err(self.trap_hint(
+            "T_FUEL",
+            "step limit exceeded: this looks like an infinite loop or far too much work for a test",
+            span,
+            Some("Make sure the loop variable changes on every path (check `continue`), or test with smaller input".to_string()),
+        ))
     }
 
-    pub fn run_main(&mut self) -> Result<Value, String> {
-        let main_fn = self
-            .fns
-            .get("main")
-            .copied()
-            .ok_or_else(|| "no `fn main()` entry point found in module".to_string())?;
-        let (ret, _) = self.call_user_fn(main_fn, Vec::new())?;
-        if let Value::Result(Err(e)) = &ret {
-            return Err(format!("`main` returned unhandled error: {}", e.display()));
-        }
-        Ok(ret)
+    fn overflow(&self, op: &str, a: i64, b: i64, span: Span) -> Ctl<'a> {
+        self.trap_hint(
+            "T_OVERFLOW",
+            format!("integer overflow: {a} {op} {b} does not fit in `Int`"),
+            span,
+            Some("Check the range before the operation, or add a `require` that bounds the inputs".to_string()),
+        )
     }
 
-    pub fn run_tests(prog: &'a Program) -> Result<Vec<TestOutcome>, String> {
-        let mut outcomes = Vec::new();
-        for item in &prog.items {
-            if let Item::Test(t) = item {
-                let cfg = VmConfig {
-                    capture_output: true,
-                    ..VmConfig::default()
-                };
-                let mut vm = Interpreter::new(prog, cfg)?;
-                let t0 = Instant::now();
-                let mut env = vec![HashMap::new()];
-                let flow = vm.exec_stmts(&t.body, &mut env);
-                let elapsed = t0.elapsed().as_micros();
-                match flow {
-                    Flow::Next(_) | Flow::Return(_) => outcomes.push(TestOutcome {
-                        name: t.name.clone(),
-                        passed: true,
-                        duration_us: elapsed,
-                        error: None,
-                        output: vm.stdout_buf,
-                    }),
-                    Flow::Trap(err) => outcomes.push(TestOutcome {
-                        name: t.name.clone(),
-                        passed: false,
-                        duration_us: elapsed,
-                        error: Some(err),
-                        output: vm.stdout_buf,
-                    }),
-                    Flow::Break | Flow::Continue => outcomes.push(TestOutcome {
-                        name: t.name.clone(),
-                        passed: false,
-                        duration_us: elapsed,
-                        error: Some("unexpected loop control flow".to_string()),
-                        output: vm.stdout_buf,
-                    }),
-                }
-            }
-        }
-        Ok(outcomes)
-    }
-
-    fn check_runtime_cap(&self, cap: Capability, op: &str) -> Result<(), String> {
+    fn check_cap(&self, cap: Capability, op: &str, span: Span) -> R<'a, ()> {
         if self.config.denied_caps.contains(&cap) {
-            return Err(format!(
-                "sandbox capability denied: `{op}` attempted to use `{}` which is blocked by runtime policy",
-                cap.as_str()
+            return Err(self.trap(
+                "T_DENIED",
+                format!("`{op}` needs capability `{}`, which is denied by the sandbox policy", cap.as_str()),
+                span,
             ));
         }
         Ok(())
     }
 
-    fn lookup_var(env: &[HashMap<String, Value>], name: &str) -> Option<Value> {
-        for scope in env.iter().rev() {
-            if let Some(v) = scope.get(name) {
-                return Some(v.clone());
-            }
-        }
-        None
-    }
-
-    fn update_var(env: &mut [HashMap<String, Value>], name: &str, val: Value) -> Result<(), String> {
-        for scope in env.iter_mut().rev() {
-            if let Some(slot) = scope.get_mut(name) {
-                *slot = val;
-                return Ok(());
-            }
-        }
-        Err(format!("undefined variable `{name}`"))
-    }
-
-    fn call_user_fn(
-        &mut self,
-        f: &'a FnDecl,
-        args: Vec<Value>,
-    ) -> Result<(Value, Vec<(usize, Value)>), String> {
-        for cap in &f.capabilities {
-            self.check_runtime_cap(*cap, &f.name)?;
-        }
-
-        let mut env: Vec<HashMap<String, Value>> = vec![HashMap::new()];
-        for (i, param) in f.params.iter().enumerate() {
-            env[0].insert(param.name.clone(), args[i].clone());
-        }
-
-        // Check `require` preconditions
-        for req in &f.requires {
-            let ok = match self.eval_expr(&req.cond, &mut env)? {
-                Value::Bool(b) => b,
-                _ => false,
-            };
-            if !ok {
-                if let Some(else_expr) = &req.else_err {
-                    let err_val = self.eval_expr(else_expr, &mut env)?;
-                    if matches!(f.ret_ty, TypeExpr::Result(_, _)) {
-                        let wb = self.collect_writebacks(f, &env);
-                        return Ok((Value::Result(Err(Box::new(err_val))), wb));
-                    } else {
-                        return Err(format!(
-                            "contract violation [require] in `fn:{}`: {}",
-                            f.name,
-                            err_val.display()
-                        ));
+    /// Values of the variables mentioned in `e`, e.g. ` (n = -4, limit = 10)`.
+    fn explain_vars(&self, e: &Expr) -> String {
+        let mut seen: Vec<String> = Vec::new();
+        walk_expr(e, &mut |x| {
+            if let ExprKind::Ident(name) = &x.kind {
+                if let Some(v) = self.lookup(name) {
+                    let text = format!("{name} = {}", clip(v.debug_repr(), 120));
+                    if !seen.contains(&text) {
+                        seen.push(text);
                     }
-                } else {
-                    return Err(format!(
-                        "contract violation [require] in `fn:{}` at line {}",
-                        f.name, req.span.line
+                }
+            }
+        });
+        if seen.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", seen.join(", "))
+        }
+    }
+
+    // ---- Variables & places ----
+
+    #[inline]
+    fn lookup(&self, name: &str) -> Option<&Value<'a>> {
+        self.stack[self.base..]
+            .iter()
+            .rev()
+            .find(|(n, _)| *n == name)
+            .map(|(_, v)| v)
+    }
+
+    /// Evaluates the index expressions of a place, outermost variable first.
+    fn resolve_place(&mut self, place: &'a Expr, steps: &mut Vec<Step<'a>>) -> R<'a, &'a str> {
+        match &place.kind {
+            ExprKind::Ident(name) => Ok(name),
+            ExprKind::Field { base, field } => {
+                let root = self.resolve_place(base, steps)?;
+                steps.push(Step::Field(field));
+                Ok(root)
+            }
+            ExprKind::Index { base, index } => {
+                let root = self.resolve_place(base, steps)?;
+                let i = self.eval_int(index)?;
+                steps.push(Step::Index(i, place.span));
+                Ok(root)
+            }
+            _ => unreachable!("checker admits only places here"),
+        }
+    }
+
+    /// Mutable access to a resolved place (copies shared containers on the way down).
+    fn place_mut(&mut self, root: &str, steps: &[Step<'a>]) -> R<'a, &mut Value<'a>> {
+        // Bounds are validated first so that the error path can borrow `self` freely.
+        let mut oob = None;
+        {
+            let mut cur = self.lookup(root).expect("checked variable");
+            for s in steps {
+                cur = match (s, cur) {
+                    (Step::Field(f), Value::Struct(sv)) => {
+                        &sv.fields.iter().find(|(n, _)| n == f).expect("checked field").1
+                    }
+                    (Step::Index(i, span), Value::List(xs)) => match usize::try_from(*i).ok().and_then(|i| xs.get(i)) {
+                        Some(v) => v,
+                        None => {
+                            oob = Some((*i, xs.len(), *span));
+                            break;
+                        }
+                    },
+                    _ => unreachable!("checked place"),
+                };
+            }
+        }
+        if let Some((i, len, span)) = oob {
+            return Err(self.index_error(i, len, span));
+        }
+        let base = self.base;
+        let mut cur = self.stack[base..]
+            .iter_mut()
+            .rev()
+            .find(|(n, _)| *n == root)
+            .map(|(_, v)| v)
+            .expect("checked variable");
+        for s in steps {
+            cur = match (s, cur) {
+                (Step::Field(f), Value::Struct(sv)) => {
+                    &mut Rc::make_mut(sv)
+                        .fields
+                        .iter_mut()
+                        .find(|(n, _)| n == f)
+                        .expect("checked field")
+                        .1
+                }
+                (Step::Index(i, _), Value::List(xs)) => &mut Rc::make_mut(xs)[*i as usize],
+                _ => unreachable!("checked place"),
+            };
+        }
+        Ok(cur)
+    }
+
+    #[cold]
+    fn index_error(&self, i: i64, len: usize, span: Span) -> Ctl<'a> {
+        let hint = if i == len as i64 && len > 0 {
+            "Valid indices end at `len(list) - 1`; loop with `for i in 0..len(list)`"
+        } else {
+            "Check `i >= 0 and i < len(list)` first, or use `get(list, i)`, which returns `T?`"
+        };
+        self.trap_hint(
+            "T_INDEX",
+            format!("index out of bounds: index {i}, list length {len}"),
+            span,
+            Some(hint.to_string()),
+        )
+    }
+
+    // ---- Calls ----
+
+    /// Returns the result and the final values of `inout` parameters, in order.
+    fn call_fn(
+        &mut self,
+        info: &Rc<FnInfo<'a>>,
+        args: Vec<Value<'a>>,
+        span: Span,
+    ) -> R<'a, (Value<'a>, Vec<Value<'a>>)> {
+        let f = info.decl;
+        self.charge(1, span)?;
+        if self.depth >= MAX_CALL_DEPTH {
+            return Err(self.trap_hint(
+                "T_RECURSION",
+                format!("recursion deeper than {MAX_CALL_DEPTH} calls while calling `{}`", f.name),
+                span,
+                Some("Make sure every recursive call moves towards a base case, or use a loop".to_string()),
+            ));
+        }
+        for cap in &f.capabilities {
+            self.check_cap(*cap, &f.name, span)?;
+        }
+
+        let saved_base = std::mem::replace(&mut self.base, self.stack.len());
+        let saved_block = std::mem::replace(&mut self.block, format!("fn:{}", f.name));
+        self.depth += 1;
+        for (p, v) in f.params.iter().zip(args) {
+            self.stack.push((&p.name, v));
+        }
+
+        let mut result = self.run_fn_body(info);
+        if let Err(Ctl::Trap(t)) = &mut result {
+            // Later reassignments are impossible for plain parameters, so these are the inputs.
+            if t.trace.len() < 64 {
+                let args: Vec<String> = f
+                    .params
+                    .iter()
+                    .enumerate()
+                    .map(|(i, p)| {
+                        let v = self.stack.get(self.base + i).map(|(_, v)| v.to_source());
+                        let inout = if p.is_inout { "inout " } else { "" };
+                        format!("{inout}{}", clip(v.unwrap_or_default(), 200))
+                    })
+                    .collect();
+                t.trace.push(TraceFrame {
+                    call: format!("{}({})", f.name, args.join(", ")),
+                    span,
+                });
+            }
+        }
+
+        let mut finals = Vec::new();
+        for (i, p) in f.params.iter().enumerate() {
+            if p.is_inout {
+                let slot = &mut self.stack[self.base + i].1;
+                finals.push(std::mem::replace(slot, Value::Unit));
+            }
+        }
+        self.stack.truncate(self.base);
+        self.base = saved_base;
+        self.block = saved_block;
+        self.depth -= 1;
+        result.map(|v| (v, finals))
+    }
+
+    fn run_fn_body(&mut self, info: &FnInfo<'a>) -> R<'a> {
+        let f = info.decl;
+        let fallible = matches!(f.ret_ty, TypeExpr::Result(_, _));
+        for req in &f.requires {
+            if self.eval_bool(&req.cond)? {
+                continue;
+            }
+            match &req.else_err {
+                Some(e) if fallible => {
+                    let v = self.eval(e)?;
+                    return Ok(Value::err(v));
+                }
+                other => {
+                    let vars = self.explain_vars(&req.cond);
+                    let note = match other {
+                        Some(m) => format!(": {}", self.eval(m)?.display()),
+                        None => String::new(),
+                    };
+                    return Err(self.trap_hint(
+                        "T_REQUIRE",
+                        format!(
+                            "contract violation [require] in `fn:{}`{note}: `{}` is false{vars}",
+                            f.name,
+                            format_expr_flat(&req.cond)
+                        ),
+                        req.span,
+                        Some(format!("Fix the caller: it must guarantee this before calling `{}`", f.name)),
                     ));
                 }
             }
         }
 
-        let ret_val = match self.exec_stmts(&f.body, &mut env) {
-            Flow::Next(v) => {
-                if f.ret_ty == TypeExpr::Unit {
-                    Value::Unit
-                } else {
-                    v
-                }
+        let saved_olds = if info.olds.is_empty() {
+            None
+        } else {
+            let mut olds = Vec::with_capacity(info.olds.len());
+            for e in &info.olds {
+                olds.push((e.span.key(), self.eval(e)?));
             }
-            Flow::Return(v) => v,
-            Flow::Trap(e) => return Err(e),
-            Flow::Break | Flow::Continue => {
-                return Err("invalid loop control outside loop".to_string())
-            }
+            Some(std::mem::replace(&mut self.olds, olds))
         };
 
-        // Check `ensure` postconditions
-        if !f.ensures.is_empty() {
-            let maybe_check_val = match (&f.ret_ty, &ret_val) {
-                (TypeExpr::Result(_, _), Value::Result(Ok(inner))) => Some((**inner).clone()),
-                (TypeExpr::Result(_, _), Value::Result(Err(_))) => None,
-                _ => Some(ret_val.clone()),
-            };
-            if let Some(res_binding) = maybe_check_val {
-                env.push(HashMap::new());
-                env.last_mut()
-                    .unwrap()
-                    .insert("result".to_string(), res_binding);
-                for ens in &f.ensures {
-                    let ok = match self.eval_expr(&ens.cond, &mut env)? {
-                        Value::Bool(b) => b,
-                        _ => false,
-                    };
-                    if !ok {
-                        return Err(format!(
-                            "contract violation [ensure] in `fn:{}` at line {} (returned `{}`)",
+        let locals = self.stack.len();
+        let value = if f.ret_ty == TypeExpr::Unit {
+            self.exec_block(&f.body).map(|()| Value::Unit)
+        } else {
+            self.eval_block(&f.body)
+        };
+        let value = match value {
+            Ok(v) | Err(Ctl::Return(v)) => v,
+            Err(other) => return Err(other),
+        };
+        self.stack.truncate(locals);
+
+        let checked = match &value {
+            Value::Result(Err(_)) if fallible => None,
+            Value::Result(Ok(v)) if fallible => Some((**v).clone()),
+            v => Some(v.clone()),
+        };
+        if let Some(result) = checked.filter(|_| !f.ensures.is_empty()) {
+            self.stack.push(("result", result));
+            for ens in &f.ensures {
+                if !self.eval_bool(&ens.cond)? {
+                    let vars = self.explain_vars(&ens.cond);
+                    return Err(self.trap_hint(
+                        "T_ENSURE",
+                        format!(
+                            "contract violation [ensure] in `fn:{}`: `{}` is false{vars}",
                             f.name,
-                            ens.span.line,
-                            ret_val.display()
-                        ));
-                    }
-                }
-                env.pop();
-            }
-        }
-
-        let writebacks = self.collect_writebacks(f, &env);
-        Ok((ret_val, writebacks))
-    }
-
-    fn collect_writebacks(
-        &self,
-        f: &FnDecl,
-        env: &[HashMap<String, Value>],
-    ) -> Vec<(usize, Value)> {
-        let mut out = Vec::new();
-        for (idx, p) in f.params.iter().enumerate() {
-            if p.is_inout {
-                if let Some(v) = env[0].get(&p.name) {
-                    out.push((idx, v.clone()));
+                            format_expr_flat(&ens.cond)
+                        ),
+                        ens.span,
+                        Some(format!("Fix the body of `{}` (or the contract, if it is wrong)", f.name)),
+                    ));
                 }
             }
+            self.stack.pop();
         }
-        out
+        if let Some(olds) = saved_olds {
+            self.olds = olds;
+        }
+        Ok(value)
     }
 
-    fn exec_stmts(&mut self, stmts: &[Stmt], env: &mut Vec<HashMap<String, Value>>) -> Flow {
-        let mut last = Value::Unit;
-        for stmt in stmts {
-            match self.exec_stmt(stmt, env) {
-                Flow::Next(v) => last = v,
-                other => return other,
+    fn eval_call(&mut self, callee: &'a str, args: &[&'a CallArg], first: Option<Value<'a>>, span: Span) -> R<'a> {
+        if let Some(info) = self.fns.get(callee).cloned() {
+            let mut vals = Vec::with_capacity(args.len() + 1);
+            vals.extend(first);
+            let mut places = Vec::new();
+            for a in args {
+                if a.is_inout {
+                    let mut steps = Vec::new();
+                    let root = self.resolve_place(&a.expr, &mut steps)?;
+                    let slot = self.place_mut(root, &steps)?;
+                    vals.push(std::mem::replace(slot, Value::Unit));
+                    places.push((root, steps));
+                } else {
+                    vals.push(self.eval(&a.expr)?);
+                }
+            }
+            let (ret, finals) = self.call_fn(&info, vals, span)?;
+            for ((root, steps), v) in places.iter().zip(finals) {
+                *self.place_mut(root, steps)? = v;
+            }
+            return Ok(ret);
+        }
+        if callee == "old" {
+            let key = args[0].expr.span.key();
+            let saved = self.olds.iter().find(|(k, _)| *k == key);
+            return Ok(saved.map(|(_, v)| v.clone()).unwrap_or(Value::Unit));
+        }
+        if args.is_empty() && first.is_none() {
+            if let Some(t) = self.types.get(callee) {
+                return Ok(Value::Struct(Rc::new(StructVal {
+                    name: &t.name,
+                    fields: Vec::new(),
+                })));
             }
         }
-        Flow::Next(last)
+        if let Some(a) = args.first().filter(|a| a.is_inout) {
+            return self.eval_mutating_builtin(callee, a, &args[1..], span);
+        }
+        let mut vals = Vec::with_capacity(args.len() + 1);
+        vals.extend(first);
+        for a in args {
+            vals.push(self.eval(&a.expr)?);
+        }
+        self.eval_builtin(callee, vals, span)
     }
 
-    fn exec_stmt(&mut self, stmt: &Stmt, env: &mut Vec<HashMap<String, Value>>) -> Flow {
-        match stmt {
-            Stmt::Let { name, value, .. } => match self.eval_expr_flow(value, env) {
-                Flow::Next(v) => {
-                    env.last_mut().unwrap().insert(name.clone(), v);
-                    Flow::Next(Value::Unit)
-                }
-                other => other,
-            },
-            Stmt::Assign {
-                target,
-                op,
-                value,
+    // ---- Statements ----
+
+    /// Runs a block as statements in its own scope.
+    fn exec_block(&mut self, stmts: &'a [Stmt]) -> R<'a, ()> {
+        let locals = self.stack.len();
+        for s in stmts {
+            self.exec_stmt(s)?;
+        }
+        self.stack.truncate(locals);
+        Ok(())
+    }
+
+    /// Runs a block whose last statement provides its value.
+    fn eval_block(&mut self, stmts: &'a [Stmt]) -> R<'a> {
+        let Some((last, init)) = stmts.split_last() else {
+            return Ok(Value::Unit);
+        };
+        let locals = self.stack.len();
+        for s in init {
+            self.exec_stmt(s)?;
+        }
+        let v = match last {
+            Stmt::Expr(e) => {
+                self.charge(1, e.span)?;
+                self.coverage.mark(e.span);
+                self.eval(e)?
+            }
+            Stmt::If {
+                branches,
+                else_body: Some(eb),
                 span,
             } => {
-                let rhs = match self.eval_expr_flow(value, env) {
-                    Flow::Next(v) => v,
-                    other => return other,
-                };
-                match target {
-                    AssignTarget::Var(vname) => {
-                        let cur = match Self::lookup_var(env, vname) {
-                            Some(v) => v,
-                            None => return Flow::Trap(format!("undefined variable `{vname}`")),
-                        };
-                        let updated = match Self::apply_assign_op(*op, cur, rhs) {
-                            Ok(v) => v,
-                            Err(e) => return Flow::Trap(e),
-                        };
-                        if let Err(e) = Self::update_var(env, vname, updated) {
-                            return Flow::Trap(e);
-                        }
-                    }
-                    AssignTarget::Field { base, field } => {
-                        let cur = match Self::lookup_var(env, base) {
-                            Some(v) => v,
-                            None => return Flow::Trap(format!("undefined variable `{base}`")),
-                        };
-                        if let Value::Struct {
-                            type_name,
-                            mut fields,
-                        } = cur
-                        {
-                            let old_f = fields.get(field).cloned().unwrap_or(Value::Unit);
-                            let new_f = match Self::apply_assign_op(*op, old_f, rhs) {
-                                Ok(v) => v,
-                                Err(e) => return Flow::Trap(e),
-                            };
-                            fields.insert(field.clone(), new_f);
-                            let _ = Self::update_var(
-                                env,
-                                base,
-                                Value::Struct { type_name, fields },
-                            );
-                        }
-                    }
-                    AssignTarget::Index { base, index } => {
-                        let idx_val = match self.eval_expr_flow(index, env) {
-                            Flow::Next(Value::Int(i)) => i,
-                            Flow::Next(_) => return Flow::Trap("index must be Int".to_string()),
-                            other => return other,
-                        };
-                        let cur = match Self::lookup_var(env, base) {
-                            Some(v) => v,
-                            None => return Flow::Trap(format!("undefined variable `{base}`")),
-                        };
-                        if let Value::List(mut xs) = cur {
-                            if idx_val < 0 || (idx_val as usize) >= xs.len() {
-                                return Flow::Trap(format!(
-                                    "index out of bounds at line {}: index {idx_val}, len {}",
-                                    span.line,
-                                    xs.len()
-                                ));
-                            }
-                            let i = idx_val as usize;
-                            let new_elem = match Self::apply_assign_op(*op, xs[i].clone(), rhs) {
-                                Ok(v) => v,
-                                Err(e) => return Flow::Trap(e),
-                            };
-                            xs[i] = new_elem;
-                            let _ = Self::update_var(env, base, Value::List(xs));
-                        }
+                self.charge(1, *span)?;
+                self.coverage.mark(*span);
+                let mut chosen = eb;
+                for (cond, body) in branches {
+                    if self.eval_bool(cond)? {
+                        chosen = body;
+                        break;
                     }
                 }
-                Flow::Next(Value::Unit)
+                self.eval_block(chosen)?
+            }
+            other => {
+                self.exec_stmt(other)?;
+                Value::Unit
+            }
+        };
+        self.stack.truncate(locals);
+        Ok(v)
+    }
+
+    /// Runs one loop iteration; `false` means `break`.
+    fn exec_iteration(&mut self, locals: usize, body: &'a [Stmt]) -> R<'a, bool> {
+        let flow = self.exec_block(body);
+        match flow {
+            Ok(()) => {
+                self.stack.truncate(locals);
+                Ok(true)
+            }
+            Err(Ctl::Continue) => {
+                self.stack.truncate(locals);
+                Ok(true)
+            }
+            Err(Ctl::Break) => {
+                self.stack.truncate(locals);
+                Ok(false)
+            }
+            Err(other) => Err(other),
+        }
+    }
+
+    fn exec_stmt(&mut self, stmt: &'a Stmt) -> R<'a, ()> {
+        let span = stmt.span();
+        self.charge(1, span)?;
+        self.coverage.mark(span);
+        match stmt {
+            Stmt::Comment(_) => Ok(()),
+            Stmt::Let { name, value, .. } => {
+                let v = self.eval(value)?;
+                self.stack.push((name, v));
+                Ok(())
+            }
+            Stmt::Assign {
+                target, op, value, ..
+            } => {
+                let rhs = self.eval(value)?;
+                let mut steps = Vec::new();
+                let root = self.resolve_place(target, &mut steps)?;
+                let Some(bin) = op.bin_op() else {
+                    *self.place_mut(root, &steps)? = rhs;
+                    return Ok(());
+                };
+                if let (BinOp::Add, Value::Str(tail)) = (bin, &rhs) {
+                    self.charge(tail.len() as u64 / 16, span)?;
+                    if let Value::Str(s) = self.place_mut(root, &steps)? {
+                        Rc::make_mut(s).push_str(tail);
+                    }
+                    return Ok(());
+                }
+                let cur = self.place_mut(root, &steps)?.clone();
+                let next = self.eval_bin(bin, cur, rhs, span)?;
+                *self.place_mut(root, &steps)? = next;
+                Ok(())
             }
             Stmt::If {
                 branches,
@@ -485,47 +1016,24 @@ impl<'a> Interpreter<'a> {
                 ..
             } => {
                 for (cond, body) in branches {
-                    let c = match self.eval_expr_flow(cond, env) {
-                        Flow::Next(Value::Bool(b)) => b,
-                        Flow::Next(_) => false,
-                        other => return other,
-                    };
-                    if c {
-                        env.push(HashMap::new());
-                        let res = self.exec_stmts(body, env);
-                        env.pop();
-                        return res;
+                    if self.eval_bool(cond)? {
+                        return self.exec_block(body);
                     }
                 }
-                if let Some(eb) = else_body {
-                    env.push(HashMap::new());
-                    let res = self.exec_stmts(eb, env);
-                    env.pop();
-                    return res;
+                match else_body {
+                    Some(eb) => self.exec_block(eb),
+                    None => Ok(()),
                 }
-                Flow::Next(Value::Unit)
             }
             Stmt::While { cond, body, .. } => {
-                loop {
-                    let c = match self.eval_expr_flow(cond, env) {
-                        Flow::Next(Value::Bool(b)) => b,
-                        Flow::Next(_) => false,
-                        other => return other,
-                    };
-                    if !c {
+                let locals = self.stack.len();
+                while self.eval_bool(cond)? {
+                    self.charge(1, span)?;
+                    if !self.exec_iteration(locals, body)? {
                         break;
                     }
-                    env.push(HashMap::new());
-                    let flow = self.exec_stmts(body, env);
-                    env.pop();
-                    match flow {
-                        Flow::Next(_) | Flow::Continue => continue,
-                        Flow::Break => break,
-                        Flow::Return(v) => return Flow::Return(v),
-                        Flow::Trap(e) => return Flow::Trap(e),
-                    }
                 }
-                Flow::Next(Value::Unit)
+                Ok(())
             }
             Stmt::ForRange {
                 var,
@@ -535,329 +1043,301 @@ impl<'a> Interpreter<'a> {
                 body,
                 ..
             } => {
-                let s = match self.eval_expr_flow(start, env) {
-                    Flow::Next(Value::Int(i)) => i,
-                    Flow::Next(_) => 0,
-                    other => return other,
-                };
-                let e = match self.eval_expr_flow(end, env) {
-                    Flow::Next(Value::Int(i)) => i,
-                    Flow::Next(_) => 0,
-                    other => return other,
-                };
-                let mut cur = s;
-                loop {
-                    let cont = if *inclusive { cur <= e } else { cur < e };
-                    if !cont {
+                let first = self.eval_int(start)?;
+                let end = self.eval_int(end)?;
+                let locals = self.stack.len();
+                let mut next = Some(first).filter(|i| if *inclusive { *i <= end } else { *i < end });
+                while let Some(i) = next {
+                    self.charge(1, span)?;
+                    self.stack.push((var, Value::Int(i)));
+                    if !self.exec_iteration(locals, body)? {
                         break;
                     }
-                    env.push(HashMap::new());
-                    env.last_mut().unwrap().insert(var.clone(), Value::Int(cur));
-                    let flow = self.exec_stmts(body, env);
-                    env.pop();
-                    cur += 1;
-                    match flow {
-                        Flow::Next(_) | Flow::Continue => continue,
-                        Flow::Break => break,
-                        Flow::Return(v) => return Flow::Return(v),
-                        Flow::Trap(err) => return Flow::Trap(err),
-                    }
+                    next = i
+                        .checked_add(1)
+                        .filter(|i| if *inclusive { *i <= end } else { *i < end });
                 }
-                Flow::Next(Value::Unit)
+                Ok(())
             }
             Stmt::ForIn {
                 var, iter, body, ..
             } => {
-                let items = match self.eval_expr_flow(iter, env) {
-                    Flow::Next(Value::List(xs)) => xs,
-                    Flow::Next(_) => Vec::new(),
-                    other => return other,
-                };
-                for item in items {
-                    env.push(HashMap::new());
-                    env.last_mut().unwrap().insert(var.clone(), item);
-                    let flow = self.exec_stmts(body, env);
-                    env.pop();
-                    match flow {
-                        Flow::Next(_) | Flow::Continue => continue,
-                        Flow::Break => break,
-                        Flow::Return(v) => return Flow::Return(v),
-                        Flow::Trap(err) => return Flow::Trap(err),
+                let items = self.eval_list(iter)?;
+                let locals = self.stack.len();
+                for item in items.iter() {
+                    self.charge(1, span)?;
+                    self.stack.push((var, item.clone()));
+                    if !self.exec_iteration(locals, body)? {
+                        break;
                     }
                 }
-                Flow::Next(Value::Unit)
+                Ok(())
             }
-            Stmt::Return { value, .. } => match value {
-                Some(e) => match self.eval_expr_flow(e, env) {
-                    Flow::Next(v) => Flow::Return(v),
-                    other => other,
-                },
-                None => Flow::Return(Value::Unit),
-            },
-            Stmt::Assert {
-                cond,
-                message,
-                span,
-            } => {
-                let ok = match self.eval_expr_flow(cond, env) {
-                    Flow::Next(Value::Bool(b)) => b,
-                    Flow::Next(_) => false,
-                    other => return other,
+            Stmt::Return { value, .. } => {
+                let v = match value {
+                    Some(e) => self.eval(e)?,
+                    None => Value::Unit,
                 };
-                if !ok {
-                    let msg = if let Some(m) = message {
-                        match self.eval_expr_flow(m, env) {
-                            Flow::Next(v) => v.display(),
-                            other => return other,
-                        }
-                    } else {
-                        format!("assertion failed at line {}", span.line)
-                    };
-                    return Flow::Trap(msg);
-                }
-                Flow::Next(Value::Unit)
+                Err(Ctl::Return(v))
             }
-            Stmt::Break(_) => Flow::Break,
-            Stmt::Continue(_) => Flow::Continue,
-            Stmt::Expr(e) => self.eval_expr_flow(e, env),
+            Stmt::Assert { cond, message, .. } => self.exec_assert(cond, message.as_ref(), span),
+            Stmt::Break(_) => Err(Ctl::Break),
+            Stmt::Continue(_) => Err(Ctl::Continue),
+            Stmt::Expr(Expr {
+                kind: ExprKind::Match { scrutinee, arms },
+                ..
+            }) => {
+                let v = self.eval(scrutinee)?;
+                let locals = self.stack.len();
+                let body = self.select_arm(arms, &v);
+                self.exec_block(body)?;
+                self.stack.truncate(locals);
+                Ok(())
+            }
+            Stmt::Expr(e) => self.eval(e).map(|_| ()),
         }
     }
 
-    fn apply_assign_op(op: AssignOp, lhs: Value, rhs: Value) -> Result<Value, String> {
-        match op {
-            AssignOp::Assign => Ok(rhs),
-            AssignOp::AddAssign => Self::eval_bin(BinOp::Add, lhs, rhs),
-            AssignOp::SubAssign => Self::eval_bin(BinOp::Sub, lhs, rhs),
-            AssignOp::MulAssign => Self::eval_bin(BinOp::Mul, lhs, rhs),
-            AssignOp::DivAssign => Self::eval_bin(BinOp::Div, lhs, rhs),
+    fn exec_assert(&mut self, cond: &'a Expr, message: Option<&'a Expr>, span: Span) -> R<'a, ()> {
+        // Comparisons evaluate each side once and report both values.
+        let mut sides = String::new();
+        let ok = match &cond.kind {
+            ExprKind::Binary { op, lhs, rhs } if !matches!(op, BinOp::And | BinOp::Or) => {
+                let l = self.eval(lhs)?;
+                let r = self.eval(rhs)?;
+                let v = self.eval_bin(*op, l.clone(), r.clone(), cond.span)?;
+                sides = format!(
+                    "\n  left:  {}\n  right: {}",
+                    clip(l.debug_repr(), 400),
+                    clip(r.debug_repr(), 400)
+                );
+                v == Value::Bool(true)
+            }
+            _ => self.eval_bool(cond)?,
+        };
+        if ok {
+            return Ok(());
+        }
+        let note = match message {
+            Some(m) => format!("{}: ", self.eval(m)?.display()),
+            None => String::new(),
+        };
+        let vars = self.explain_vars(cond);
+        Err(self.trap(
+            "T_ASSERT",
+            format!(
+                "assertion failed: {note}`{}` is false{vars}{sides}",
+                format_expr_flat(cond)
+            ),
+            span,
+        ))
+    }
+
+    /// Finds the first matching arm and binds its variables.
+    fn select_arm(&mut self, arms: &'a [MatchArm], v: &Value<'a>) -> &'a [Stmt] {
+        for arm in arms {
+            let hit = match (&arm.pattern, v) {
+                (Pattern::Wildcard(_), _) | (Pattern::NoneLit(_), Value::Option(None)) => true,
+                (Pattern::Bind(n, _), v) => {
+                    self.stack.push((n, v.clone()));
+                    true
+                }
+                (Pattern::IntLit(a, _), Value::Int(b)) => a == b,
+                (Pattern::BoolLit(a, _), Value::Bool(b)) => a == b,
+                (Pattern::StrLit(a, _), Value::Str(b)) => *a == **b,
+                (Pattern::Some(n, _), Value::Option(Some(x)))
+                | (Pattern::Ok(n, _), Value::Result(Ok(x)))
+                | (Pattern::Err(n, _), Value::Result(Err(x))) => {
+                    self.stack.push((n, (**x).clone()));
+                    true
+                }
+                (Pattern::EnumVariant { variant, bindings, .. }, Value::Enum(e)) => {
+                    let same = variant == e.variant;
+                    if same {
+                        for (n, x) in bindings.iter().zip(&e.payload) {
+                            self.stack.push((n, x.clone()));
+                        }
+                    }
+                    same
+                }
+                _ => false,
+            };
+            if hit {
+                return &arm.body;
+            }
+        }
+        unreachable!("checker guarantees exhaustive matches")
+    }
+
+    // ---- Expressions ----
+
+    fn eval_bool(&mut self, e: &'a Expr) -> R<'a, bool> {
+        match self.eval(e)? {
+            Value::Bool(b) => Ok(b),
+            other => unreachable!("checked Bool, got {}", other.display()),
         }
     }
 
-    fn eval_expr(&mut self, expr: &Expr, env: &mut Vec<HashMap<String, Value>>) -> Result<Value, String> {
-        match self.eval_expr_flow(expr, env) {
-            Flow::Next(v) | Flow::Return(v) => Ok(v),
-            Flow::Trap(e) => Err(e),
-            Flow::Break | Flow::Continue => Err("unexpected break/continue in expression".to_string()),
+    fn eval_int(&mut self, e: &'a Expr) -> R<'a, i64> {
+        match self.eval(e)? {
+            Value::Int(i) => Ok(i),
+            other => unreachable!("checked Int, got {}", other.display()),
         }
     }
 
-    fn eval_expr_flow(&mut self, expr: &Expr, env: &mut Vec<HashMap<String, Value>>) -> Flow {
-        match &expr.kind {
-            ExprKind::UnitLit => Flow::Next(Value::Unit),
-            ExprKind::IntLit(n) => Flow::Next(Value::Int(*n)),
-            ExprKind::FloatLit(f) => Flow::Next(Value::Float(*f)),
-            ExprKind::BoolLit(b) => Flow::Next(Value::Bool(*b)),
-            ExprKind::StrLit(s) => Flow::Next(Value::Str(s.clone())),
+    fn eval_list(&mut self, e: &'a Expr) -> R<'a, Rc<Vec<Value<'a>>>> {
+        match self.eval(e)? {
+            Value::List(xs) => Ok(xs),
+            other => unreachable!("checked List, got {}", other.display()),
+        }
+    }
+
+    fn eval(&mut self, expr: &'a Expr) -> R<'a> {
+        Ok(match &expr.kind {
+            ExprKind::UnitLit => Value::Unit,
+            ExprKind::IntLit(n) => Value::Int(*n),
+            ExprKind::FloatLit(f) => Value::Float(*f),
+            ExprKind::BoolLit(b) => Value::Bool(*b),
+            ExprKind::StrLit(s) => Value::str(s.as_str()),
+            ExprKind::NoneLit => Value::Option(None),
+            ExprKind::Ident(name) => match self.lookup(name) {
+                Some(v) => v.clone(),
+                None => return self.eval_const(name),
+            },
+            ExprKind::OkWrap(e) => Value::ok(self.eval(e)?),
+            ExprKind::ErrWrap(e) => Value::err(self.eval(e)?),
+            ExprKind::SomeWrap(e) => Value::some(self.eval(e)?),
+            ExprKind::Unary { op, expr: sub } => match (op, self.eval(sub)?) {
+                (UnaryOp::Neg, Value::Int(i)) => match i.checked_neg() {
+                    Some(n) => Value::Int(n),
+                    None => return Err(self.overflow("-", 0, i, expr.span)),
+                },
+                (UnaryOp::Neg, Value::Float(f)) => Value::Float(-f),
+                (UnaryOp::Not, Value::Bool(b)) => Value::Bool(!b),
+                (_, v) => unreachable!("checked unary operand, got {}", v.display()),
+            },
+            ExprKind::Binary { op, lhs, rhs } => match op {
+                BinOp::And => Value::Bool(self.eval_bool(lhs)? && self.eval_bool(rhs)?),
+                BinOp::Or => Value::Bool(self.eval_bool(lhs)? || self.eval_bool(rhs)?),
+                _ => {
+                    let l = self.eval(lhs)?;
+                    let r = self.eval(rhs)?;
+                    return self.eval_bin(*op, l, r, expr.span);
+                }
+            },
+            ExprKind::Try(inner) => match self.eval(inner)? {
+                Value::Result(Ok(v)) | Value::Option(Some(v)) => unwrap_rc(v),
+                fail => return Err(Ctl::Return(fail)),
+            },
+            ExprKind::Field { base, field } => {
+                if let ExprKind::Ident(name) = &base.kind {
+                    if self.lookup(name).is_none() {
+                        if let Some(e) = self.enums.get(name.as_str()) {
+                            return Ok(Value::Enum(Rc::new(EnumVal {
+                                name: &e.name,
+                                variant: field,
+                                payload: Vec::new(),
+                            })));
+                        }
+                    }
+                }
+                match self.eval(base)? {
+                    Value::Struct(s) => s
+                        .fields
+                        .iter()
+                        .find(|(n, _)| n == field)
+                        .map(|(_, v)| v.clone())
+                        .expect("checked field"),
+                    v => unreachable!("checked record, got {}", v.display()),
+                }
+            }
+            ExprKind::Index { base, index } => {
+                let xs = self.eval_list(base)?;
+                let i = self.eval_int(index)?;
+                match usize::try_from(i).ok().and_then(|i| xs.get(i)) {
+                    Some(v) => v.clone(),
+                    None => return Err(self.index_error(i, xs.len(), expr.span)),
+                }
+            }
+            ExprKind::Call { callee, args } => {
+                let refs: Vec<&'a CallArg> = args.iter().collect();
+                return self.eval_call(callee, &refs, None, expr.span);
+            }
+            ExprKind::IfExpr {
+                cond,
+                then_expr,
+                else_expr,
+            } => {
+                let branch = if self.eval_bool(cond)? { then_expr } else { else_expr };
+                self.coverage.mark(branch.span);
+                return self.eval(branch);
+            }
+            ExprKind::Match { scrutinee, arms } => {
+                let v = self.eval(scrutinee)?;
+                let locals = self.stack.len();
+                let body = self.select_arm(arms, &v);
+                let out = self.eval_block(body)?;
+                self.stack.truncate(locals);
+                out
+            }
+            ExprKind::Pipe { lhs, stage } => return self.eval_pipe(lhs, stage, expr.span),
+            _ => return self.eval_aggregate(expr),
+        })
+    }
+
+    /// Literals and constructors with many parts (kept apart so `eval`'s stack frame stays small).
+    #[inline(never)]
+    fn eval_aggregate(&mut self, expr: &'a Expr) -> R<'a> {
+        Ok(match &expr.kind {
             ExprKind::InterpStr(parts) => {
                 let mut out = String::new();
                 for p in parts {
                     match p {
                         InterpPart::Literal(lit) => out.push_str(lit),
-                        InterpPart::Expr(sub) => match self.eval_expr_flow(sub, env) {
-                            Flow::Next(v) => out.push_str(&v.display()),
-                            other => return other,
-                        },
+                        InterpPart::Expr(sub) => out.push_str(&self.eval(sub)?.display()),
                     }
                 }
-                Flow::Next(Value::Str(out))
-            }
-            ExprKind::NoneLit => Flow::Next(Value::Option(None)),
-            ExprKind::Ident(name) => {
-                if let Some(v) = Self::lookup_var(env, name) {
-                    Flow::Next(v)
-                } else if let Some(v) = self.consts.get(name) {
-                    Flow::Next(v.clone())
-                } else {
-                    Flow::Trap(format!("undefined variable `{name}`"))
-                }
+                self.charge(out.len() as u64 / 16, expr.span)?;
+                Value::str(out)
             }
             ExprKind::ListLit(elems) => {
                 let mut out = Vec::with_capacity(elems.len());
                 for e in elems {
-                    match self.eval_expr_flow(e, env) {
-                        Flow::Next(v) => out.push(v),
-                        other => return other,
-                    }
+                    out.push(self.eval(e)?);
                 }
-                Flow::Next(Value::List(out))
+                Value::list(out)
             }
             ExprKind::MapLit(entries) => {
                 let mut map = BTreeMap::new();
                 for (k, v) in entries {
-                    let kv = match self.eval_expr_flow(k, env) {
-                        Flow::Next(val) => val,
-                        other => return other,
-                    };
-                    let vv = match self.eval_expr_flow(v, env) {
-                        Flow::Next(val) => val,
-                        other => return other,
-                    };
-                    match MapKey::from_val(&kv) {
-                        Ok(mk) => {
-                            map.insert(mk, vv);
-                        }
-                        Err(e) => return Flow::Trap(e),
-                    }
+                    let k = MapKey::from_val(self.eval(k)?);
+                    map.insert(k, self.eval(v)?);
                 }
-                Flow::Next(Value::Map(map))
-            }
-            ExprKind::OkWrap(inner) => match self.eval_expr_flow(inner, env) {
-                Flow::Next(v) => Flow::Next(Value::Result(Ok(Box::new(v)))),
-                other => other,
-            },
-            ExprKind::ErrWrap(inner) => match self.eval_expr_flow(inner, env) {
-                Flow::Next(v) => Flow::Next(Value::Result(Err(Box::new(v)))),
-                other => other,
-            },
-            ExprKind::SomeWrap(inner) => match self.eval_expr_flow(inner, env) {
-                Flow::Next(v) => Flow::Next(Value::Option(Some(Box::new(v)))),
-                other => other,
-            },
-            ExprKind::Unary { op, expr: sub } => {
-                let v = match self.eval_expr_flow(sub, env) {
-                    Flow::Next(val) => val,
-                    other => return other,
-                };
-                match (op, v) {
-                    (UnaryOp::Neg, Value::Int(i)) => Flow::Next(Value::Int(-i)),
-                    (UnaryOp::Neg, Value::Float(f)) => Flow::Next(Value::Float(-f)),
-                    (UnaryOp::Not, Value::Bool(b)) => Flow::Next(Value::Bool(!b)),
-                    _ => Flow::Trap("invalid unary operation".to_string()),
-                }
-            }
-            ExprKind::Binary { op, lhs, rhs } => {
-                // Short-circuit `and` / `or`
-                if *op == BinOp::And {
-                    return match self.eval_expr_flow(lhs, env) {
-                        Flow::Next(Value::Bool(false)) => Flow::Next(Value::Bool(false)),
-                        Flow::Next(Value::Bool(true)) => self.eval_expr_flow(rhs, env),
-                        Flow::Next(_) => Flow::Trap("`and` requires Bool".to_string()),
-                        other => other,
-                    };
-                }
-                if *op == BinOp::Or {
-                    return match self.eval_expr_flow(lhs, env) {
-                        Flow::Next(Value::Bool(true)) => Flow::Next(Value::Bool(true)),
-                        Flow::Next(Value::Bool(false)) => self.eval_expr_flow(rhs, env),
-                        Flow::Next(_) => Flow::Trap("`or` requires Bool".to_string()),
-                        other => other,
-                    };
-                }
-
-                let lv = match self.eval_expr_flow(lhs, env) {
-                    Flow::Next(v) => v,
-                    other => return other,
-                };
-                let rv = match self.eval_expr_flow(rhs, env) {
-                    Flow::Next(v) => v,
-                    other => return other,
-                };
-                match Self::eval_bin(*op, lv, rv) {
-                    Ok(v) => Flow::Next(v),
-                    Err(e) => Flow::Trap(e),
-                }
-            }
-            ExprKind::Try(inner) => match self.eval_expr_flow(inner, env) {
-                Flow::Next(Value::Result(Ok(v))) => Flow::Next(*v),
-                Flow::Next(Value::Result(Err(e))) => Flow::Return(Value::Result(Err(e))),
-                Flow::Next(Value::Option(Some(v))) => Flow::Next(*v),
-                Flow::Next(Value::Option(None)) => Flow::Return(Value::Option(None)),
-                Flow::Next(other) => {
-                    Flow::Trap(format!("`?` applied to non-fallible value `{}`", other.display()))
-                }
-                other => other,
-            },
-            ExprKind::Field { base, field } => {
-                // Unit enum variant `EnumName.Variant`
-                if let ExprKind::Ident(maybe_enum) = &base.kind {
-                    if Self::lookup_var(env, maybe_enum).is_none()
-                        && !self.consts.contains_key(maybe_enum)
-                        && self.enums.contains_key(maybe_enum)
-                    {
-                        return Flow::Next(Value::Enum {
-                            enum_name: maybe_enum.clone(),
-                            variant: field.clone(),
-                            payload: Vec::new(),
-                        });
-                    }
-                }
-                let bv = match self.eval_expr_flow(base, env) {
-                    Flow::Next(v) => v,
-                    other => return other,
-                };
-                match bv {
-                    Value::Struct { fields, .. } => match fields.get(field) {
-                        Some(v) => Flow::Next(v.clone()),
-                        None => Flow::Trap(format!("missing field `{field}`")),
-                    },
-                    other => Flow::Trap(format!(
-                        "cannot access `.{field}` on `{}`",
-                        other.display()
-                    )),
-                }
-            }
-            ExprKind::Index { base, index } => {
-                let bv = match self.eval_expr_flow(base, env) {
-                    Flow::Next(v) => v,
-                    other => return other,
-                };
-                let iv = match self.eval_expr_flow(index, env) {
-                    Flow::Next(Value::Int(i)) => i,
-                    Flow::Next(_) => return Flow::Trap("list index must be Int".to_string()),
-                    other => return other,
-                };
-                match bv {
-                    Value::List(xs) => {
-                        if iv < 0 || (iv as usize) >= xs.len() {
-                            Flow::Trap(format!(
-                                "index out of bounds at line {}: index {iv}, len {}",
-                                expr.span.line,
-                                xs.len()
-                            ))
-                        } else {
-                            Flow::Next(xs[iv as usize].clone())
-                        }
-                    }
-                    other => Flow::Trap(format!("cannot index into `{}`", other.display())),
-                }
+                Value::Map(Rc::new(map))
             }
             ExprKind::StructInit { type_name, fields } => {
-                let mut map = BTreeMap::new();
-                for (fname, fexpr) in fields {
-                    match self.eval_expr_flow(fexpr, env) {
-                        Flow::Next(v) => {
-                            map.insert(fname.clone(), v);
-                        }
-                        other => return other,
-                    }
+                let mut vals = Vec::with_capacity(fields.len());
+                for (n, e) in fields {
+                    vals.push((n.as_str(), self.eval(e)?));
                 }
-                Flow::Next(Value::Struct {
-                    type_name: type_name.clone(),
-                    fields: map,
-                })
+                if let Some(decl) = self.types.get(type_name.as_str()) {
+                    vals.sort_by_key(|(n, _)| decl.fields.iter().position(|f| f.name == *n));
+                }
+                Value::Struct(Rc::new(StructVal {
+                    name: type_name,
+                    fields: vals,
+                }))
             }
             ExprKind::WithUpdate { base, updates } => {
-                let bv = match self.eval_expr_flow(base, env) {
-                    Flow::Next(v) => v,
-                    other => return other,
-                };
-                if let Value::Struct {
-                    type_name,
-                    mut fields,
-                } = bv
-                {
-                    for (fname, fexpr) in updates {
-                        match self.eval_expr_flow(fexpr, env) {
-                            Flow::Next(v) => {
-                                fields.insert(fname.clone(), v);
-                            }
-                            other => return other,
-                        }
+                let mut v = self.eval(base)?;
+                for (n, e) in updates {
+                    let x = self.eval(e)?;
+                    if let Value::Struct(s) = &mut v {
+                        let slot = Rc::make_mut(s).fields.iter_mut().find(|(f, _)| f == n);
+                        slot.expect("checked field").1 = x;
                     }
-                    Flow::Next(Value::Struct { type_name, fields })
-                } else {
-                    Flow::Trap("`with` update requires struct value".to_string())
                 }
+                v
             }
             ExprKind::EnumInit {
                 enum_name,
@@ -865,842 +1345,567 @@ impl<'a> Interpreter<'a> {
                 args,
             } => {
                 let mut payload = Vec::with_capacity(args.len());
-                for (_, aexpr) in args {
-                    match self.eval_expr_flow(aexpr, env) {
-                        Flow::Next(v) => payload.push(v),
-                        other => return other,
-                    }
+                for (_, e) in args {
+                    payload.push(self.eval(e)?);
                 }
-                Flow::Next(Value::Enum {
-                    enum_name: enum_name.clone(),
-                    variant: variant.clone(),
-                    payload,
-                })
-            }
-            ExprKind::Call { callee, args } => self.eval_call(callee, args, expr.span.line, env),
-            ExprKind::IfExpr {
-                cond,
-                then_expr,
-                else_expr,
-            } => match self.eval_expr_flow(cond, env) {
-                Flow::Next(Value::Bool(true)) => self.eval_expr_flow(then_expr, env),
-                Flow::Next(Value::Bool(false)) => self.eval_expr_flow(else_expr, env),
-                Flow::Next(_) => Flow::Trap("`if` condition must be Bool".to_string()),
-                other => other,
-            },
-            ExprKind::Match { scrutinee, arms } => {
-                let sv = match self.eval_expr_flow(scrutinee, env) {
-                    Flow::Next(v) => v,
-                    other => return other,
-                };
-                for arm in arms {
-                    if let Some(bindings) = Self::match_pattern(&arm.pattern, &sv) {
-                        env.push(bindings);
-                        let res = self.exec_stmts(&arm.body, env);
-                        env.pop();
-                        return res;
-                    }
-                }
-                Flow::Trap(format!(
-                    "non-exhaustive match fell through for `{}`",
-                    sv.display()
-                ))
-            }
-            ExprKind::Pipe { lhs, stage } => self.eval_pipe(lhs, stage, expr.span.line, env),
-        }
-    }
-
-    fn match_pattern(pat: &Pattern, val: &Value) -> Option<HashMap<String, Value>> {
-        let mut binds = HashMap::new();
-        match (pat, val) {
-            (Pattern::Wildcard(_), _) => Some(binds),
-            (Pattern::Bind(name, _), v) => {
-                binds.insert(name.clone(), v.clone());
-                Some(binds)
-            }
-            (Pattern::IntLit(a, _), Value::Int(b)) if a == b => Some(binds),
-            (Pattern::BoolLit(a, _), Value::Bool(b)) if a == b => Some(binds),
-            (Pattern::StrLit(a, _), Value::Str(b)) if a == b => Some(binds),
-            (Pattern::NoneLit(_), Value::Option(None)) => Some(binds),
-            (Pattern::Some(name, _), Value::Option(Some(inner))) => {
-                if name != "_" {
-                    binds.insert(name.clone(), (**inner).clone());
-                }
-                Some(binds)
-            }
-            (Pattern::Ok(name, _), Value::Result(Ok(inner))) => {
-                if name != "_" {
-                    binds.insert(name.clone(), (**inner).clone());
-                }
-                Some(binds)
-            }
-            (Pattern::Err(name, _), Value::Result(Err(inner))) => {
-                if name != "_" {
-                    binds.insert(name.clone(), (**inner).clone());
-                }
-                Some(binds)
-            }
-            (
-                Pattern::EnumVariant {
-                    enum_name,
+                Value::Enum(Rc::new(EnumVal {
+                    name: enum_name,
                     variant,
-                    bindings,
-                    ..
-                },
-                Value::Enum {
-                    enum_name: ve,
-                    variant: vv,
                     payload,
-                },
-            ) if enum_name == ve && variant == vv && bindings.len() == payload.len() => {
-                for (b, pv) in bindings.iter().zip(payload.iter()) {
-                    if b != "_" {
-                        binds.insert(b.clone(), pv.clone());
+                }))
+            }
+            _ => unreachable!("handled by `eval`"),
+        })
+    }
+
+    #[inline(never)]
+    fn eval_const(&mut self, name: &str) -> R<'a> {
+        if let Some(v) = self.consts.get(name) {
+            return Ok(v.clone());
+        }
+        let decl = *self.const_decls.get(name).expect("checked constant");
+        // Constants are evaluated on first use, in a frame of their own.
+        let saved_base = std::mem::replace(&mut self.base, self.stack.len());
+        let saved_block = std::mem::replace(&mut self.block, format!("const:{name}"));
+        let v = self.eval(&decl.value);
+        self.stack.truncate(self.base);
+        self.base = saved_base;
+        self.block = saved_block;
+        let v = v?;
+        self.consts.insert(&decl.name, v.clone());
+        Ok(v)
+    }
+
+    fn eval_bin(&self, op: BinOp, l: Value<'a>, r: Value<'a>, span: Span) -> R<'a> {
+        use BinOp::*;
+        if let (Value::Int(a), Value::Int(b)) = (&l, &r) {
+            let (a, b) = (*a, *b);
+            let arith = match op {
+                Add => a.checked_add(b),
+                Sub => a.checked_sub(b),
+                Mul => a.checked_mul(b),
+                Div | Mod if b == 0 => {
+                    return Err(self.trap_hint(
+                        "T_DIV_ZERO",
+                        format!("division by zero: {a} {} 0", op.as_str()),
+                        span,
+                        Some("Handle a zero divisor first (`if`), or declare `require divisor != 0`".to_string()),
+                    ))
+                }
+                Div => a.checked_div(b),
+                Mod => a.checked_rem(b),
+                Eq => return Ok(Value::Bool(a == b)),
+                Ne => return Ok(Value::Bool(a != b)),
+                Lt => return Ok(Value::Bool(a < b)),
+                Le => return Ok(Value::Bool(a <= b)),
+                Gt => return Ok(Value::Bool(a > b)),
+                Ge => return Ok(Value::Bool(a >= b)),
+                And | Or => unreachable!("short-circuited"),
+            };
+            return match arith {
+                Some(n) => Ok(Value::Int(n)),
+                None => Err(self.overflow(op.as_str(), a, b, span)),
+            };
+        }
+        Ok(match (op, &l, &r) {
+            (Eq, a, b) => Value::Bool(a == b),
+            (Ne, a, b) => Value::Bool(a != b),
+            (_, Value::Float(a), Value::Float(b)) => match op {
+                Add => Value::Float(a + b),
+                Sub => Value::Float(a - b),
+                Mul => Value::Float(a * b),
+                Div => Value::Float(a / b),
+                Lt => Value::Bool(a < b),
+                Le => Value::Bool(a <= b),
+                Gt => Value::Bool(a > b),
+                Ge => Value::Bool(a >= b),
+                _ => unreachable!("checked float operator"),
+            },
+            (_, Value::Str(a), Value::Str(b)) => match op {
+                Add => Value::str(format!("{a}{b}")),
+                Lt => Value::Bool(a < b),
+                Le => Value::Bool(a <= b),
+                Gt => Value::Bool(a > b),
+                Ge => Value::Bool(a >= b),
+                _ => unreachable!("checked text operator"),
+            },
+            _ => unreachable!("checked operands for `{}`", op.as_str()),
+        })
+    }
+
+    /// Evaluates a lambda body with its parameters bound.
+    fn apply(&mut self, params: &[(&'a str, Value<'a>)], body: &'a Expr) -> R<'a> {
+        self.charge(1, body.span)?;
+        let locals = self.stack.len();
+        self.stack.extend(params.iter().cloned());
+        let v = self.eval(body)?;
+        self.stack.truncate(locals);
+        Ok(v)
+    }
+
+    #[inline(never)]
+    fn eval_pipe(&mut self, lhs: &'a Expr, stage: &'a PipeStage, span: Span) -> R<'a> {
+        if let PipeStage::Call { callee, extra_args } = stage {
+            let first = self.eval(lhs)?;
+            let refs: Vec<&'a CallArg> = extra_args.iter().collect();
+            return self.eval_call(callee, &refs, Some(first), span);
+        }
+        let items = self.eval_list(lhs)?;
+        let yes = Value::Bool(true);
+        Ok(match stage {
+            PipeStage::Filter { param, body } => {
+                let mut out = Vec::new();
+                for x in items.iter() {
+                    if self.apply(&[(param, x.clone())], body)? == yes {
+                        out.push(x.clone());
                     }
                 }
-                Some(binds)
+                Value::list(out)
             }
-            _ => None,
-        }
-    }
-
-    fn eval_bin(op: BinOp, lv: Value, rv: Value) -> Result<Value, String> {
-        match op {
-            BinOp::Add => match (lv, rv) {
-                (Value::Int(a), Value::Int(b)) => Ok(Value::Int(a.wrapping_add(b))),
-                (Value::Float(a), Value::Float(b)) => Ok(Value::Float(a + b)),
-                (Value::Str(a), Value::Str(b)) => Ok(Value::Str(format!("{a}{b}"))),
-                _ => Err("invalid operands for `+`".to_string()),
-            },
-            BinOp::Sub => match (lv, rv) {
-                (Value::Int(a), Value::Int(b)) => Ok(Value::Int(a.wrapping_sub(b))),
-                (Value::Float(a), Value::Float(b)) => Ok(Value::Float(a - b)),
-                _ => Err("invalid operands for `-`".to_string()),
-            },
-            BinOp::Mul => match (lv, rv) {
-                (Value::Int(a), Value::Int(b)) => Ok(Value::Int(a.wrapping_mul(b))),
-                (Value::Float(a), Value::Float(b)) => Ok(Value::Float(a * b)),
-                _ => Err("invalid operands for `*`".to_string()),
-            },
-            BinOp::Div => match (lv, rv) {
-                (Value::Int(_), Value::Int(0)) => Err("integer division by zero".to_string()),
-                (Value::Int(a), Value::Int(b)) => Ok(Value::Int(a / b)),
-                (Value::Float(a), Value::Float(b)) => Ok(Value::Float(a / b)),
-                _ => Err("invalid operands for `/`".to_string()),
-            },
-            BinOp::Mod => match (lv, rv) {
-                (Value::Int(_), Value::Int(0)) => Err("integer modulo by zero".to_string()),
-                (Value::Int(a), Value::Int(b)) => Ok(Value::Int(a % b)),
-                _ => Err("invalid operands for `%`".to_string()),
-            },
-            BinOp::Eq => Ok(Value::Bool(lv == rv)),
-            BinOp::Ne => Ok(Value::Bool(lv != rv)),
-            BinOp::Lt => Self::eval_cmp(&lv, &rv, |o| o.is_lt()),
-            BinOp::Le => Self::eval_cmp(&lv, &rv, |o| o.is_le()),
-            BinOp::Gt => Self::eval_cmp(&lv, &rv, |o| o.is_gt()),
-            BinOp::Ge => Self::eval_cmp(&lv, &rv, |o| o.is_ge()),
-            BinOp::And | BinOp::Or => unreachable!(),
-        }
-    }
-
-    fn eval_cmp(
-        lv: &Value,
-        rv: &Value,
-        pred: impl FnOnce(std::cmp::Ordering) -> bool,
-    ) -> Result<Value, String> {
-        let ord = match (lv, rv) {
-            (Value::Int(a), Value::Int(b)) => Some(a.cmp(b)),
-            (Value::Float(a), Value::Float(b)) => a.partial_cmp(b),
-            (Value::Str(a), Value::Str(b)) => Some(a.cmp(b)),
-            _ => return Err("ordering comparison requires Int, Float, or Str".to_string()),
-        };
-        Ok(Value::Bool(ord.map(pred).unwrap_or(false)))
-    }
-
-    fn eval_pipe(
-        &mut self,
-        lhs: &Expr,
-        stage: &PipeStage,
-        line: usize,
-        env: &mut Vec<HashMap<String, Value>>,
-    ) -> Flow {
-        match stage {
-            PipeStage::Call { callee, extra_args } => {
-                let mut all_args = Vec::with_capacity(1 + extra_args.len());
-                all_args.push(CallArg {
-                    is_inout: false,
-                    expr: lhs.clone(),
-                    span: lhs.span,
-                });
-                all_args.extend(extra_args.iter().cloned());
-                self.eval_call(callee, &all_args, line, env)
-            }
-            _ => {
-                let items = match self.eval_expr_flow(lhs, env) {
-                    Flow::Next(Value::List(xs)) => xs,
-                    Flow::Next(_) => return Flow::Trap("pipeline expects List".to_string()),
-                    other => return other,
-                };
-                match stage {
-                    PipeStage::Filter { param, body } => {
-                        let mut out = Vec::new();
-                        for it in items {
-                            env.push(HashMap::new());
-                            env.last_mut().unwrap().insert(param.clone(), it.clone());
-                            let keep = self.eval_expr_flow(body, env);
-                            env.pop();
-                            match keep {
-                                Flow::Next(Value::Bool(true)) => out.push(it),
-                                Flow::Next(Value::Bool(false)) => {}
-                                Flow::Next(_) => return Flow::Trap("filter predicate must return Bool".to_string()),
-                                other => return other,
-                            }
-                        }
-                        Flow::Next(Value::List(out))
-                    }
-                    PipeStage::Map { param, body } => {
-                        let mut out = Vec::with_capacity(items.len());
-                        for it in items {
-                            env.push(HashMap::new());
-                            env.last_mut().unwrap().insert(param.clone(), it);
-                            let mapped = self.eval_expr_flow(body, env);
-                            env.pop();
-                            match mapped {
-                                Flow::Next(v) => out.push(v),
-                                other => return other,
-                            }
-                        }
-                        Flow::Next(Value::List(out))
-                    }
-                    PipeStage::Fold {
-                        init,
-                        acc_param,
-                        item_param,
-                        body,
-                    } => {
-                        let mut acc = match self.eval_expr_flow(init, env) {
-                            Flow::Next(v) => v,
-                            other => return other,
-                        };
-                        for it in items {
-                            env.push(HashMap::new());
-                            let scope = env.last_mut().unwrap();
-                            scope.insert(acc_param.clone(), acc);
-                            scope.insert(item_param.clone(), it);
-                            let next = self.eval_expr_flow(body, env);
-                            env.pop();
-                            match next {
-                                Flow::Next(v) => acc = v,
-                                other => return other,
-                            }
-                        }
-                        Flow::Next(acc)
-                    }
-                    PipeStage::Any { param, body } => {
-                        for it in items {
-                            env.push(HashMap::new());
-                            env.last_mut().unwrap().insert(param.clone(), it);
-                            let r = self.eval_expr_flow(body, env);
-                            env.pop();
-                            match r {
-                                Flow::Next(Value::Bool(true)) => return Flow::Next(Value::Bool(true)),
-                                Flow::Next(Value::Bool(false)) => {}
-                                other => return other,
-                            }
-                        }
-                        Flow::Next(Value::Bool(false))
-                    }
-                    PipeStage::All { param, body } => {
-                        for it in items {
-                            env.push(HashMap::new());
-                            env.last_mut().unwrap().insert(param.clone(), it);
-                            let r = self.eval_expr_flow(body, env);
-                            env.pop();
-                            match r {
-                                Flow::Next(Value::Bool(true)) => {}
-                                Flow::Next(Value::Bool(false)) => return Flow::Next(Value::Bool(false)),
-                                other => return other,
-                            }
-                        }
-                        Flow::Next(Value::Bool(true))
-                    }
-                    PipeStage::Find { param, body } => {
-                        for it in items {
-                            env.push(HashMap::new());
-                            env.last_mut().unwrap().insert(param.clone(), it.clone());
-                            let r = self.eval_expr_flow(body, env);
-                            env.pop();
-                            match r {
-                                Flow::Next(Value::Bool(true)) => {
-                                    return Flow::Next(Value::Option(Some(Box::new(it))))
-                                }
-                                Flow::Next(Value::Bool(false)) => {}
-                                other => return other,
-                            }
-                        }
-                        Flow::Next(Value::Option(None))
-                    }
-                    PipeStage::Call { .. } => unreachable!(),
+            PipeStage::Map { param, body } => {
+                let mut out = Vec::with_capacity(items.len());
+                for x in items.iter() {
+                    out.push(self.apply(&[(param, x.clone())], body)?);
                 }
+                Value::list(out)
             }
-        }
+            PipeStage::Fold {
+                init,
+                acc_param,
+                item_param,
+                body,
+            } => {
+                let mut acc = self.eval(init)?;
+                for x in items.iter() {
+                    acc = self.apply(&[(acc_param, acc), (item_param, x.clone())], body)?;
+                }
+                acc
+            }
+            PipeStage::Any { param, body } => {
+                for x in items.iter() {
+                    if self.apply(&[(param, x.clone())], body)? == yes {
+                        return Ok(yes);
+                    }
+                }
+                Value::Bool(false)
+            }
+            PipeStage::All { param, body } => {
+                for x in items.iter() {
+                    if self.apply(&[(param, x.clone())], body)? != yes {
+                        return Ok(Value::Bool(false));
+                    }
+                }
+                yes
+            }
+            PipeStage::Find { param, body } => {
+                for x in items.iter() {
+                    if self.apply(&[(param, x.clone())], body)? == yes {
+                        return Ok(Value::some(x.clone()));
+                    }
+                }
+                Value::Option(None)
+            }
+            PipeStage::SortBy { param, body } => {
+                let mut keyed = Vec::with_capacity(items.len());
+                for x in items.iter() {
+                    keyed.push((self.apply(&[(param, x.clone())], body)?, x.clone()));
+                }
+                keyed.sort_by(|(a, _), (b, _)| cmp_values(a, b));
+                Value::list(keyed.into_iter().map(|(_, x)| x).collect())
+            }
+            PipeStage::Call { .. } => unreachable!("handled above"),
+        })
     }
 
-    fn eval_call(
-        &mut self,
-        callee: &str,
-        args: &[CallArg],
-        line: usize,
-        env: &mut Vec<HashMap<String, Value>>,
-    ) -> Flow {
-        let mut vals = Vec::with_capacity(args.len());
-        let mut inout_names: Vec<Option<String>> = Vec::with_capacity(args.len());
+    // ---- Built-ins ----
 
-        for arg in args {
-            if arg.is_inout {
-                if let ExprKind::Ident(vname) = &arg.expr.kind {
-                    inout_names.push(Some(vname.clone()));
+    #[inline(never)]
+    fn eval_mutating_builtin(
+        &mut self,
+        name: &str,
+        target: &'a CallArg,
+        rest: &[&'a CallArg],
+        span: Span,
+    ) -> R<'a> {
+        let mut steps = Vec::new();
+        let root = self.resolve_place(&target.expr, &mut steps)?;
+        let mut vals = Vec::with_capacity(rest.len());
+        for a in rest {
+            vals.push(self.eval(&a.expr)?);
+        }
+        let mut vals = vals.into_iter();
+        let mut next = || vals.next().expect("checked arity");
+        let slot = self.place_mut(root, &steps)?;
+        let mut bad_index = None;
+        let out = match (name, slot) {
+            ("push", Value::List(xs)) => {
+                Rc::make_mut(xs).push(next());
+                Value::Unit
+            }
+            ("pop", Value::List(xs)) => Value::Option(Rc::make_mut(xs).pop().map(Rc::new)),
+            ("insert", Value::List(xs)) => {
+                let (i, v) = (as_int(&next()), next());
+                if i < 0 || i as usize > xs.len() {
+                    bad_index = Some((i, xs.len()));
                 } else {
-                    inout_names.push(None);
+                    Rc::make_mut(xs).insert(i as usize, v);
                 }
-            } else {
-                inout_names.push(None);
+                Value::Unit
             }
-            match self.eval_expr_flow(&arg.expr, env) {
-                Flow::Next(v) => vals.push(v),
-                other => return other,
+            ("remove_at", Value::List(xs)) => {
+                let i = as_int(&next());
+                if i < 0 || i as usize >= xs.len() {
+                    bad_index = Some((i, xs.len()));
+                    Value::Unit
+                } else {
+                    Rc::make_mut(xs).remove(i as usize)
+                }
             }
+            ("map_set", Value::Map(m)) => {
+                let k = MapKey::from_val(next());
+                Rc::make_mut(m).insert(k, next());
+                Value::Unit
+            }
+            ("map_remove", Value::Map(m)) => {
+                let k = MapKey::from_val(next());
+                Value::Option(Rc::make_mut(m).remove(&k).map(Rc::new))
+            }
+            (other, _) => unreachable!("unknown mutating built-in `{other}`"),
+        };
+        match bad_index {
+            Some((i, len)) => Err(self.index_error(i, len, span)),
+            None => Ok(out),
         }
+    }
 
-        if let Some(user_fn) = self.fns.get(callee).copied() {
-            match self.call_user_fn(user_fn, vals) {
-                Ok((ret, writebacks)) => {
-                    for (idx, new_val) in writebacks {
-                        if let Some(Some(vname)) = inout_names.get(idx) {
-                            let _ = Self::update_var(env, vname, new_val);
-                        }
+    fn write_out(&mut self, text: &str) {
+        if self.config.capture_output {
+            self.output.push_str(text);
+        } else {
+            // A closed pipe (`blocks run x | head`) is not the program's fault.
+            let _ = std::io::stdout().write_all(text.as_bytes());
+        }
+    }
+
+    #[inline(never)]
+    fn eval_builtin(&mut self, name: &str, vals: Vec<Value<'a>>, span: Span) -> R<'a> {
+        use Value::*;
+        if let Some(cap) = crate::builtins::lookup(name).first().and_then(|b| b.capability()) {
+            self.check_cap(cap, name, span)?;
+        }
+        let io_result = |r: std::io::Result<()>| match r {
+            Ok(()) => Value::ok(Unit),
+            Err(e) => Value::err(Value::str(e.to_string())),
+        };
+        Ok(match (name, vals.as_slice()) {
+            // ---- Effects ----
+            ("print", [v]) => {
+                self.write_out(&v.display());
+                Unit
+            }
+            ("println", [v]) => {
+                self.write_out(&format!("{}\n", v.display()));
+                Unit
+            }
+            ("eprintln", [v]) => {
+                if self.config.capture_output {
+                    self.write_out(&format!("{}\n", v.display()));
+                } else {
+                    let _ = writeln!(std::io::stderr(), "{}", v.display());
+                }
+                Unit
+            }
+            ("read_line", []) => {
+                let mut line = String::new();
+                let n = if self.config.capture_output {
+                    0
+                } else {
+                    let _ = std::io::stdout().flush();
+                    std::io::stdin().lock().read_line(&mut line).unwrap_or(0)
+                };
+                if n == 0 {
+                    Option(None)
+                } else {
+                    Value::some(Value::str(line.trim_end_matches(['\n', '\r'])))
+                }
+            }
+            ("read_file", [Str(p)]) => match fs::read_to_string(p.as_str()) {
+                Ok(s) => Value::ok(Value::str(s)),
+                Err(e) => Value::err(Value::str(e.to_string())),
+            },
+            ("file_exists", [Str(p)]) => Bool(std::path::Path::new(p.as_str()).exists()),
+            ("write_file", [Str(p), Str(t)]) => io_result(fs::write(p.as_str(), t.as_bytes())),
+            ("append_file", [Str(p), Str(t)]) => io_result(
+                OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(p.as_str())
+                    .and_then(|mut f| f.write_all(t.as_bytes())),
+            ),
+            ("env_get", [Str(k)]) => {
+                // `std::env::var` panics on names that cannot exist, such as "" or "A=B".
+                let valid = !k.is_empty() && !k.contains(['=', '\0']);
+                let v = if valid { std::env::var(k.as_str()).ok() } else { None };
+                Option(v.map(|v| Rc::new(Value::str(v))))
+            }
+            ("args", []) => Value::list(self.config.cli_args.iter().map(Value::str).collect()),
+            ("now_ms", []) => Int(SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_millis() as i64)
+                .unwrap_or(0)),
+            ("now_ns", []) => Int(self.start_instant.elapsed().as_nanos() as i64),
+            ("rand_int", [Int(lo), Int(hi)]) => {
+                if lo > hi {
+                    return Err(self.trap(
+                        "T_RANGE",
+                        format!("rand_int: min {lo} is greater than max {hi}"),
+                        span,
+                    ));
+                }
+                let width = (*hi as i128 - *lo as i128 + 1) as u128;
+                Int((*lo as i128 + (self.next_rand() as u128 % width) as i128) as i64)
+            }
+
+            // ---- Testing ----
+            ("assert_eq", [a, b]) => {
+                if a != b {
+                    return Err(self.trap(
+                        "T_ASSERT",
+                        format!(
+                            "assert_eq failed:\n  actual:   {}\n  expected: {}",
+                            clip(a.debug_repr(), 400),
+                            clip(b.debug_repr(), 400)
+                        ),
+                        span,
+                    ));
+                }
+                Unit
+            }
+
+            // ---- Math & conversions ----
+            ("abs", [Int(i)]) => match i.checked_abs() {
+                Some(n) => Int(n),
+                None => return Err(self.overflow("-", 0, *i, span)),
+            },
+            ("abs", [Float(f)]) => Float(f.abs()),
+            ("min", [Int(a), Int(b)]) => Int(*a.min(b)),
+            ("min", [Float(a), Float(b)]) => Float(a.min(*b)),
+            ("max", [Int(a), Int(b)]) => Int(*a.max(b)),
+            ("max", [Float(a), Float(b)]) => Float(a.max(*b)),
+            ("clamp", [Int(x), Int(lo), Int(hi)]) => Int((*x).max(*lo).min(*hi)),
+            ("clamp", [Float(x), Float(lo), Float(hi)]) => Float(x.max(*lo).min(*hi)),
+            ("pow", [Int(b), Int(e)]) => {
+                if *e < 0 {
+                    return Err(self.trap_hint(
+                        "T_RANGE",
+                        format!("pow: negative exponent {e} for an `Int` base"),
+                        span,
+                        Some("Use `pow(to_float(base), to_float(exponent))` for fractions".to_string()),
+                    ));
+                }
+                match int_pow(*b, *e) {
+                    Some(n) => Int(n),
+                    None => return Err(self.overflow("to the power of", *b, *e, span)),
+                }
+            }
+            ("pow", [Float(a), Float(b)]) => Float(a.powf(*b)),
+            ("sqrt", [Float(f)]) => Float(f.sqrt()),
+            ("floor", [Float(f)]) => Float(f.floor()),
+            ("ceil", [Float(f)]) => Float(f.ceil()),
+            ("round", [Float(f)]) => Float(f.round()),
+            ("to_float", [Int(i)]) => Float(*i as f64),
+            ("to_float", [Float(f)]) => Float(*f),
+            ("to_int", [Float(f)]) => {
+                if !(*f >= -9.223372036854775808e18 && *f < 9.223372036854775808e18) {
+                    return Err(self.trap("T_RANGE", format!("to_int: {f:?} does not fit in `Int`"), span));
+                }
+                Int(*f as i64)
+            }
+            ("to_int", [Int(i)]) => Int(*i),
+            ("to_int", [Bool(b)]) => Int(i64::from(*b)),
+            ("to_str", [v]) => Value::str(v.display()),
+            ("parse_int", [Str(s)]) => match s.trim().parse::<i64>() {
+                Ok(n) => Value::ok(Int(n)),
+                Err(_) => Value::err(Value::str(format!("cannot parse {} as Int", quote_str(s)))),
+            },
+            ("parse_float", [Str(s)]) => match s.trim().parse::<f64>() {
+                Ok(n) if n.is_finite() => Value::ok(Float(n)),
+                _ => Value::err(Value::str(format!("cannot parse {} as Float", quote_str(s)))),
+            },
+
+            // ---- Text ----
+            ("len" | "count", [Str(s)]) => Int(s.chars().count() as i64),
+            ("is_empty", [Str(s)]) => Bool(s.is_empty()),
+            ("trim", [Str(s)]) => Value::str(s.trim()),
+            ("upper", [Str(s)]) => Value::str(s.to_uppercase()),
+            ("lower", [Str(s)]) => Value::str(s.to_lowercase()),
+            ("contains", [Str(s), Str(p)]) => Bool(s.contains(p.as_str())),
+            ("starts_with", [Str(s), Str(p)]) => Bool(s.starts_with(p.as_str())),
+            ("ends_with", [Str(s), Str(p)]) => Bool(s.ends_with(p.as_str())),
+            ("index_of", [Str(s), Str(p)]) => Option(
+                s.find(p.as_str())
+                    .map(|b| Rc::new(Int(s[..b].chars().count() as i64))),
+            ),
+            ("replace", [Str(s), Str(a), Str(b)]) => Value::str(s.replace(a.as_str(), b)),
+            ("split", [Str(s), Str(sep)]) if sep.is_empty() => {
+                Value::list(s.chars().map(|c| Value::str(c)).collect())
+            }
+            ("split", [Str(s), Str(sep)]) => Value::list(s.split(sep.as_str()).map(Value::str).collect()),
+            ("lines", [Str(s)]) => Value::list(s.lines().map(Value::str).collect()),
+            ("chars", [Str(s)]) => Value::list(s.chars().map(|c| Value::str(c)).collect()),
+            ("join", [List(xs), Str(sep)]) => {
+                let parts: Vec<String> = xs.iter().map(|v| v.display()).collect();
+                Value::str(parts.join(sep))
+            }
+            ("slice" | "slice_str", [Str(s), Int(a), Int(b)]) => {
+                let (lo, hi) = slice_bounds(*a, *b, s.chars().count());
+                Value::str(s.chars().skip(lo).take(hi - lo).collect::<String>())
+            }
+            ("char_at", [Str(s), Int(i)]) => Option(
+                usize::try_from(*i)
+                    .ok()
+                    .and_then(|i| s.chars().nth(i))
+                    .map(|c| Rc::new(Value::str(c))),
+            ),
+            ("char_code", [Str(s)]) => Option(s.chars().next().map(|c| Rc::new(Int(c as i64)))),
+            ("char_from", [Int(i)]) => Option(
+                u32::try_from(*i)
+                    .ok()
+                    .and_then(char::from_u32)
+                    .map(|c| Rc::new(Value::str(c))),
+            ),
+
+            // ---- Lists ----
+            ("len" | "count", [List(xs)]) => Int(xs.len() as i64),
+            ("is_empty", [List(xs)]) => Bool(xs.is_empty()),
+            ("get", [List(xs), Int(i)]) => Option(
+                usize::try_from(*i)
+                    .ok()
+                    .and_then(|i| xs.get(i))
+                    .map(|v| Rc::new(v.clone())),
+            ),
+            ("contains", [List(xs), v]) => Bool(xs.contains(v)),
+            ("index_of", [List(xs), v]) => {
+                Option(xs.iter().position(|x| x == v).map(|i| Rc::new(Int(i as i64))))
+            }
+            ("slice", [List(xs), Int(a), Int(b)]) => {
+                let (lo, hi) = slice_bounds(*a, *b, xs.len());
+                Value::list(xs[lo..hi].to_vec())
+            }
+            ("concat", [List(a), List(b)]) => {
+                self.charge(b.len() as u64 / 16, span)?;
+                let mut out = Vec::with_capacity(a.len() + b.len());
+                out.extend(a.iter().cloned());
+                out.extend(b.iter().cloned());
+                Value::list(out)
+            }
+            ("range", [Int(a), Int(b)]) => {
+                let n = (*b as i128 - *a as i128).max(0);
+                self.check_len("range", n, span)?;
+                Value::list((*a..*b).map(Int).collect())
+            }
+            ("repeat", [v, Int(n)]) => {
+                self.check_len("repeat", *n as i128, span)?;
+                Value::list(vec![v.clone(); (*n).max(0) as usize])
+            }
+            ("sum", [List(xs)]) => {
+                // The element type of an empty list is only known statically.
+                if self.checked.ty_at(span) == Some(&Ty::Float) {
+                    Float(xs.iter().fold(0.0, |a, x| match x {
+                        Float(f) => a + f,
+                        _ => a,
+                    }))
+                } else {
+                    let mut total = Int(0);
+                    for x in xs.iter() {
+                        total = self.eval_bin(BinOp::Add, total, x.clone(), span)?;
                     }
-                    return Flow::Next(ret);
+                    total
                 }
-                Err(e) => return Flow::Trap(e),
             }
-        }
-
-        // Empty struct fallback `EmptyStruct()`
-        if vals.is_empty()
-            && callee
-                .chars()
-                .next()
-                .map_or(false, |c| c.is_ascii_uppercase())
-        {
-            return Flow::Next(Value::Struct {
-                type_name: callee.to_string(),
-                fields: BTreeMap::new(),
-            });
-        }
-
-        match self.eval_builtin(callee, &mut vals, line) {
-            Ok((ret, mutated_idx_0)) => {
-                if mutated_idx_0 {
-                    if let Some(Some(vname)) = inout_names.first() {
-                        let _ = Self::update_var(env, vname, vals.remove(0));
-                    }
-                }
-                Flow::Next(ret)
+            ("sort", [List(xs)]) => {
+                let mut out = xs.to_vec();
+                out.sort_by(cmp_values);
+                Value::list(out)
             }
-            Err(e) => Flow::Trap(e),
+            ("reverse", [List(xs)]) => Value::list(xs.iter().rev().cloned().collect()),
+
+            // ---- Maps ----
+            ("len" | "count", [Map(m)]) => Int(m.len() as i64),
+            ("is_empty", [Map(m)]) => Bool(m.is_empty()),
+            ("map_get", [Map(m), k]) => {
+                Option(m.get(&MapKey::from_val(k.clone())).map(|v| Rc::new(v.clone())))
+            }
+            ("map_has", [Map(m), k]) => Bool(m.contains_key(&MapKey::from_val(k.clone()))),
+            ("map_keys", [Map(m)]) => Value::list(m.keys().map(|k| k.to_val()).collect()),
+            ("map_values", [Map(m)]) => Value::list(m.values().cloned().collect()),
+
+            // ---- Optional & fallible values ----
+            ("is_some", [Option(o)]) => Bool(o.is_some()),
+            ("is_none", [Option(o)]) => Bool(o.is_none()),
+            ("is_ok", [Result(r)]) => Bool(r.is_ok()),
+            ("is_err", [Result(r)]) => Bool(r.is_err()),
+            ("unwrap_or", [Option(Some(v)), _]) | ("unwrap_or", [Result(Ok(v)), _]) => (**v).clone(),
+            ("unwrap_or", [_, fallback]) => fallback.clone(),
+            (other, _) => unreachable!("built-in `{other}` is declared but not implemented"),
+        })
+    }
+
+    fn check_len(&mut self, op: &str, n: i128, span: Span) -> R<'a, ()> {
+        if n > MAX_LIST_LEN as i128 {
+            return Err(self.trap(
+                "T_LIMIT",
+                format!("{op}: a list of {n} elements exceeds the limit of {MAX_LIST_LEN}"),
+                span,
+            ));
         }
+        self.charge(n.max(0) as u64 / 4, span)
     }
 
     fn next_rand(&mut self) -> u64 {
+        // xorshift64*
         let mut x = self.rng_state;
-        x ^= x << 13;
-        x ^= x >> 7;
-        x ^= x << 17;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
         self.rng_state = x;
-        x
+        x.wrapping_mul(0x2545F4914F6CDD1D)
     }
+}
 
-    fn eval_builtin(
-        &mut self,
-        callee: &str,
-        vals: &mut Vec<Value>,
-        line: usize,
-    ) -> Result<(Value, bool), String> {
-        match callee {
-            "print" => {
-                self.check_runtime_cap(Capability::Io, "print")?;
-                let s = vals[0].display();
-                if self.config.capture_output {
-                    self.stdout_buf.push_str(&s);
-                } else {
-                    print!("{s}");
-                }
-                Ok((Value::Unit, false))
-            }
-            "println" => {
-                self.check_runtime_cap(Capability::Io, "println")?;
-                let s = vals[0].display();
-                if self.config.capture_output {
-                    self.stdout_buf.push_str(&s);
-                    self.stdout_buf.push('\n');
-                } else {
-                    println!("{s}");
-                }
-                Ok((Value::Unit, false))
-            }
-            "eprintln" => {
-                self.check_runtime_cap(Capability::Io, "eprintln")?;
-                let s = vals[0].display();
-                if self.config.capture_output {
-                    self.stdout_buf.push_str(&s);
-                    self.stdout_buf.push('\n');
-                } else {
-                    eprintln!("{s}");
-                }
-                Ok((Value::Unit, false))
-            }
-            "read_file" => {
-                self.check_runtime_cap(Capability::FsRead, "read_file")?;
-                let path = vals[0].display();
-                let res = match fs::read_to_string(&path) {
-                    Ok(c) => Value::Result(Ok(Box::new(Value::Str(c)))),
-                    Err(e) => Value::Result(Err(Box::new(Value::Str(e.to_string())))),
-                };
-                Ok((res, false))
-            }
-            "file_exists" => {
-                self.check_runtime_cap(Capability::FsRead, "file_exists")?;
-                let path = vals[0].display();
-                Ok((Value::Bool(std::path::Path::new(&path).exists()), false))
-            }
-            "write_file" => {
-                self.check_runtime_cap(Capability::FsWrite, "write_file")?;
-                let path = vals[0].display();
-                let content = vals[1].display();
-                let res = match fs::write(&path, content) {
-                    Ok(()) => Value::Result(Ok(Box::new(Value::Unit))),
-                    Err(e) => Value::Result(Err(Box::new(Value::Str(e.to_string())))),
-                };
-                Ok((res, false))
-            }
-            "append_file" => {
-                self.check_runtime_cap(Capability::FsWrite, "append_file")?;
-                let path = vals[0].display();
-                let content = vals[1].display();
-                let res = match OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(&path)
-                    .and_then(|mut f| f.write_all(content.as_bytes()))
-                {
-                    Ok(()) => Value::Result(Ok(Box::new(Value::Unit))),
-                    Err(e) => Value::Result(Err(Box::new(Value::Str(e.to_string())))),
-                };
-                Ok((res, false))
-            }
-            "env_get" => {
-                self.check_runtime_cap(Capability::Env, "env_get")?;
-                let key = vals[0].display();
-                let opt = std::env::var(&key)
-                    .ok()
-                    .map(|v| Box::new(Value::Str(v)));
-                Ok((Value::Option(opt), false))
-            }
-            "args" => {
-                self.check_runtime_cap(Capability::Env, "args")?;
-                let list = self
-                    .config
-                    .cli_args
-                    .iter()
-                    .cloned()
-                    .map(Value::Str)
-                    .collect();
-                Ok((Value::List(list), false))
-            }
-            "now_ms" => {
-                self.check_runtime_cap(Capability::Time, "now_ms")?;
-                let ms = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .map(|d| d.as_millis() as i64)
-                    .unwrap_or(0);
-                Ok((Value::Int(ms), false))
-            }
-            "now_ns" => {
-                self.check_runtime_cap(Capability::Time, "now_ns")?;
-                let ns = self.start_instant.elapsed().as_nanos() as i64;
-                Ok((Value::Int(ns), false))
-            }
-            "rand_int" => {
-                self.check_runtime_cap(Capability::Rand, "rand_int")?;
-                if let (Value::Int(lo), Value::Int(hi)) = (&vals[0], &vals[1]) {
-                    if hi <= lo {
-                        return Ok((Value::Int(*lo), false));
-                    }
-                    let span = (*hi - *lo + 1) as u64;
-                    let r = *lo + (self.next_rand() % span) as i64;
-                    Ok((Value::Int(r), false))
-                } else {
-                    Err("rand_int expects Int bounds".to_string())
-                }
-            }
-            "assert_eq" => {
-                if vals[0] != vals[1] {
-                    Err(format!(
-                        "assert_eq failed at line {line}:\n  left:  {}\n  right: {}",
-                        vals[0].debug_repr(),
-                        vals[1].debug_repr()
-                    ))
-                } else {
-                    Ok((Value::Unit, false))
-                }
-            }
-            "abs" => match &vals[0] {
-                Value::Int(i) => Ok((Value::Int(i.abs()), false)),
-                Value::Float(f) => Ok((Value::Float(f.abs()), false)),
-                _ => Err("abs expects numeric".to_string()),
-            },
-            "min" => match (&vals[0], &vals[1]) {
-                (Value::Int(a), Value::Int(b)) => Ok((Value::Int(*a.min(b)), false)),
-                (Value::Float(a), Value::Float(b)) => Ok((Value::Float(a.min(*b)), false)),
-                _ => Err("min expects numeric".to_string()),
-            },
-            "max" => match (&vals[0], &vals[1]) {
-                (Value::Int(a), Value::Int(b)) => Ok((Value::Int(*a.max(b)), false)),
-                (Value::Float(a), Value::Float(b)) => Ok((Value::Float(a.max(*b)), false)),
-                _ => Err("max expects numeric".to_string()),
-            },
-            "clamp" => match (&vals[0], &vals[1], &vals[2]) {
-                (Value::Int(x), Value::Int(lo), Value::Int(hi)) => {
-                    Ok((Value::Int((*x).max(*lo).min(*hi)), false))
-                }
-                (Value::Float(x), Value::Float(lo), Value::Float(hi)) => {
-                    Ok((Value::Float(x.max(*lo).min(*hi)), false))
-                }
-                _ => Err("clamp expects numeric".to_string()),
-            },
-            "to_float" => match &vals[0] {
-                Value::Int(i) => Ok((Value::Float(*i as f64), false)),
-                Value::Float(f) => Ok((Value::Float(*f), false)),
-                _ => Err("to_float expects Int or Float".to_string()),
-            },
-            "to_int" => match &vals[0] {
-                Value::Float(f) => Ok((Value::Int(*f as i64), false)),
-                Value::Int(i) => Ok((Value::Int(*i), false)),
-                Value::Bool(b) => Ok((Value::Int(if *b { 1 } else { 0 }), false)),
-                _ => Err("to_int expects Float, Int, or Bool".to_string()),
-            },
-            "to_str" => Ok((Value::Str(vals[0].display()), false)),
-            "parse_int" => {
-                let s = vals[0].display();
-                match s.trim().parse::<i64>() {
-                    Ok(n) => Ok((Value::Result(Ok(Box::new(Value::Int(n)))), false)),
-                    Err(e) => Ok((
-                        Value::Result(Err(Box::new(Value::Str(e.to_string())))),
-                        false,
-                    )),
-                }
-            }
-            "parse_float" => {
-                let s = vals[0].display();
-                match s.trim().parse::<f64>() {
-                    Ok(n) => Ok((Value::Result(Ok(Box::new(Value::Float(n)))), false)),
-                    Err(e) => Ok((
-                        Value::Result(Err(Box::new(Value::Str(e.to_string())))),
-                        false,
-                    )),
-                }
-            }
-            "sqrt" => match &vals[0] {
-                Value::Float(f) => Ok((Value::Float(f.sqrt()), false)),
-                _ => Err("sqrt expects Float".to_string()),
-            },
-            "floor" => match &vals[0] {
-                Value::Float(f) => Ok((Value::Float(f.floor()), false)),
-                _ => Err("floor expects Float".to_string()),
-            },
-            "ceil" => match &vals[0] {
-                Value::Float(f) => Ok((Value::Float(f.ceil()), false)),
-                _ => Err("ceil expects Float".to_string()),
-            },
-            "pow" => match (&vals[0], &vals[1]) {
-                (Value::Float(a), Value::Float(b)) => Ok((Value::Float(a.powf(*b)), false)),
-                _ => Err("pow expects Float".to_string()),
-            },
-            "trim" => Ok((Value::Str(vals[0].display().trim().to_string()), false)),
-            "upper" => Ok((Value::Str(vals[0].display().to_uppercase()), false)),
-            "lower" => Ok((Value::Str(vals[0].display().to_lowercase()), false)),
-            "contains" => match &vals[0] {
-                Value::Str(s) => Ok((Value::Bool(s.contains(&vals[1].display())), false)),
-                Value::List(xs) => Ok((Value::Bool(xs.contains(&vals[1])), false)),
-                _ => Err("contains expects Str or List".to_string()),
-            },
-            "starts_with" => Ok((
-                Value::Bool(vals[0].display().starts_with(&vals[1].display())),
-                false,
-            )),
-            "ends_with" => Ok((
-                Value::Bool(vals[0].display().ends_with(&vals[1].display())),
-                false,
-            )),
-            "replace" => Ok((
-                Value::Str(
-                    vals[0]
-                        .display()
-                        .replace(&vals[1].display(), &vals[2].display()),
-                ),
-                false,
-            )),
-            "split" => {
-                let s = vals[0].display();
-                let sep = vals[1].display();
-                let parts: Vec<Value> = s.split(&sep).map(|p| Value::Str(p.to_string())).collect();
-                Ok((Value::List(parts), false))
-            }
-            "lines" => {
-                let s = vals[0].display();
-                let parts: Vec<Value> = s.lines().map(|p| Value::Str(p.to_string())).collect();
-                Ok((Value::List(parts), false))
-            }
-            "chars" => {
-                let s = vals[0].display();
-                let parts: Vec<Value> = s.chars().map(|c| Value::Str(c.to_string())).collect();
-                Ok((Value::List(parts), false))
-            }
-            "join" => {
-                let sep = vals[1].display();
-                if let Value::List(xs) = &vals[0] {
-                    let ss: Vec<String> = xs.iter().map(|v| v.display()).collect();
-                    Ok((Value::Str(ss.join(&sep)), false))
-                } else {
-                    Err("join expects List[Str]".to_string())
-                }
-            }
-            "slice_str" => {
-                let s = vals[0].display();
-                if let (Value::Int(a), Value::Int(b)) = (&vals[1], &vals[2]) {
-                    let chars: Vec<char> = s.chars().collect();
-                    let lo = (*a).max(0) as usize;
-                    let hi = ((*b).max(0) as usize).min(chars.len());
-                    let out: String = if lo <= hi && lo <= chars.len() {
-                        chars[lo..hi].iter().collect()
-                    } else {
-                        String::new()
-                    };
-                    Ok((Value::Str(out), false))
-                } else {
-                    Err("slice_str bounds must be Int".to_string())
-                }
-            }
-            "char_at" => {
-                let s = vals[0].display();
-                if let Value::Int(idx) = vals[1] {
-                    if idx < 0 {
-                        return Ok((Value::Option(None), false));
-                    }
-                    let opt = s
-                        .chars()
-                        .nth(idx as usize)
-                        .map(|c| Box::new(Value::Str(c.to_string())));
-                    Ok((Value::Option(opt), false))
-                } else {
-                    Err("char_at index must be Int".to_string())
-                }
-            }
-            "len" | "count" => {
-                let n = match &vals[0] {
-                    Value::Str(s) => s.chars().count() as i64,
-                    Value::List(xs) => xs.len() as i64,
-                    Value::Map(m) => m.len() as i64,
-                    _ => 0,
-                };
-                Ok((Value::Int(n), false))
-            }
-            "is_empty" => {
-                let e = match &vals[0] {
-                    Value::Str(s) => s.is_empty(),
-                    Value::List(xs) => xs.is_empty(),
-                    Value::Map(m) => m.is_empty(),
-                    _ => true,
-                };
-                Ok((Value::Bool(e), false))
-            }
-            "push" => {
-                let elem = vals[1].clone();
-                if let Value::List(xs) = &mut vals[0] {
-                    xs.push(elem);
-                    Ok((Value::Unit, true))
-                } else {
-                    Err("push expects List".to_string())
-                }
-            }
-            "pop" => {
-                if let Value::List(xs) = &mut vals[0] {
-                    let popped = xs.pop().map(Box::new);
-                    Ok((Value::Option(popped), true))
-                } else {
-                    Err("pop expects List".to_string())
-                }
-            }
-            "get" => {
-                if let (Value::List(xs), Value::Int(idx)) = (&vals[0], &vals[1]) {
-                    if *idx < 0 || (*idx as usize) >= xs.len() {
-                        Ok((Value::Option(None), false))
-                    } else {
-                        Ok((
-                            Value::Option(Some(Box::new(xs[*idx as usize].clone()))),
-                            false,
-                        ))
-                    }
-                } else {
-                    Err("get expects (List, Int)".to_string())
-                }
-            }
-            "range" => {
-                if let (Value::Int(a), Value::Int(b)) = (&vals[0], &vals[1]) {
-                    let list: Vec<Value> = (*a..*b).map(Value::Int).collect();
-                    Ok((Value::List(list), false))
-                } else {
-                    Err("range expects (Int, Int)".to_string())
-                }
-            }
-            "repeat" => {
-                if let Value::Int(n) = vals[1] {
-                    let count = n.max(0) as usize;
-                    Ok((Value::List(vec![vals[0].clone(); count]), false))
-                } else {
-                    Err("repeat count must be Int".to_string())
-                }
-            }
-            "sum" => {
-                if let Value::List(xs) = &vals[0] {
-                    if xs.iter().any(|v| matches!(v, Value::Float(_))) {
-                        let mut acc = 0.0;
-                        for v in xs {
-                            if let Value::Float(f) = v {
-                                acc += *f;
-                            }
-                        }
-                        Ok((Value::Float(acc), false))
-                    } else {
-                        let mut acc: i64 = 0;
-                        for v in xs {
-                            if let Value::Int(i) = v {
-                                acc = acc.wrapping_add(*i);
-                            }
-                        }
-                        Ok((Value::Int(acc), false))
-                    }
-                } else {
-                    Err("sum expects List".to_string())
-                }
-            }
-            "sort" => {
-                if let Value::List(xs) = &vals[0] {
-                    let mut out = xs.clone();
-                    out.sort_by(|a, b| match (a, b) {
-                        (Value::Int(x), Value::Int(y)) => x.cmp(y),
-                        (Value::Str(x), Value::Str(y)) => x.cmp(y),
-                        (Value::Bool(x), Value::Bool(y)) => x.cmp(y),
-                        _ => std::cmp::Ordering::Equal,
-                    });
-                    Ok((Value::List(out), false))
-                } else {
-                    Err("sort expects List".to_string())
-                }
-            }
-            "reverse" => {
-                if let Value::List(xs) = &vals[0] {
-                    let mut out = xs.clone();
-                    out.reverse();
-                    Ok((Value::List(out), false))
-                } else {
-                    Err("reverse expects List".to_string())
-                }
-            }
-            "concat" => {
-                if let (Value::List(a), Value::List(b)) = (&vals[0], &vals[1]) {
-                    let mut out = Vec::with_capacity(a.len() + b.len());
-                    out.extend_from_slice(a);
-                    out.extend_from_slice(b);
-                    Ok((Value::List(out), false))
-                } else {
-                    Err("concat expects two Lists".to_string())
-                }
-            }
-            "map_get" => {
-                let k = MapKey::from_val(&vals[1])?;
-                if let Value::Map(m) = &vals[0] {
-                    Ok((Value::Option(m.get(&k).cloned().map(Box::new)), false))
-                } else {
-                    Err("map_get expects Map".to_string())
-                }
-            }
-            "map_has" => {
-                let k = MapKey::from_val(&vals[1])?;
-                if let Value::Map(m) = &vals[0] {
-                    Ok((Value::Bool(m.contains_key(&k)), false))
-                } else {
-                    Err("map_has expects Map".to_string())
-                }
-            }
-            "map_set" => {
-                let k = MapKey::from_val(&vals[1])?;
-                let v = vals[2].clone();
-                if let Value::Map(m) = &mut vals[0] {
-                    m.insert(k, v);
-                    Ok((Value::Unit, true))
-                } else {
-                    Err("map_set expects Map".to_string())
-                }
-            }
-            "map_remove" => {
-                let k = MapKey::from_val(&vals[1])?;
-                if let Value::Map(m) = &mut vals[0] {
-                    Ok((Value::Option(m.remove(&k).map(Box::new)), true))
-                } else {
-                    Err("map_remove expects Map".to_string())
-                }
-            }
-            "map_keys" => {
-                if let Value::Map(m) = &vals[0] {
-                    Ok((Value::List(m.keys().map(|k| k.to_val()).collect()), false))
-                } else {
-                    Err("map_keys expects Map".to_string())
-                }
-            }
-            "map_values" => {
-                if let Value::Map(m) = &vals[0] {
-                    Ok((Value::List(m.values().cloned().collect()), false))
-                } else {
-                    Err("map_values expects Map".to_string())
-                }
-            }
-            "is_some" => match &vals[0] {
-                Value::Option(o) => Ok((Value::Bool(o.is_some()), false)),
-                _ => Err("is_some expects Option".to_string()),
-            },
-            "is_none" => match &vals[0] {
-                Value::Option(o) => Ok((Value::Bool(o.is_none()), false)),
-                _ => Err("is_none expects Option".to_string()),
-            },
-            "is_ok" => match &vals[0] {
-                Value::Result(r) => Ok((Value::Bool(r.is_ok()), false)),
-                _ => Err("is_ok expects Result".to_string()),
-            },
-            "is_err" => match &vals[0] {
-                Value::Result(r) => Ok((Value::Bool(r.is_err()), false)),
-                _ => Err("is_err expects Result".to_string()),
-            },
-            "unwrap_or" => {
-                let fallback = vals[1].clone();
-                match &vals[0] {
-                    Value::Option(Some(v)) | Value::Result(Ok(v)) => Ok(((**v).clone(), false)),
-                    Value::Option(None) | Value::Result(Err(_)) => Ok((fallback, false)),
-                    _ => Err("unwrap_or expects Option or Result".to_string()),
-                }
-            }
-            other => Err(format!("unknown built-in `{other}`")),
-        }
+fn unwrap_rc<'a>(v: Rc<Value<'a>>) -> Value<'a> {
+    Rc::try_unwrap(v).unwrap_or_else(|rc| (*rc).clone())
+}
+
+fn as_int(v: &Value) -> i64 {
+    match v {
+        Value::Int(i) => *i,
+        other => unreachable!("checked Int, got {}", other.display()),
+    }
+}
+
+/// `start..end` clamped to `0..=len`; never inverted.
+fn slice_bounds(start: i64, end: i64, len: usize) -> (usize, usize) {
+    let clamp = |i: i64| (i.max(0) as u64).min(len as u64) as usize;
+    let (lo, hi) = (clamp(start), clamp(end));
+    (lo, hi.max(lo))
+}
+
+fn int_pow(base: i64, exp: i64) -> Option<i64> {
+    match base {
+        0 | 1 => Some(if exp == 0 { 1 } else { base }),
+        -1 => Some(if exp % 2 == 0 { 1 } else { -1 }),
+        _ => u32::try_from(exp).ok().and_then(|e| base.checked_pow(e)),
+    }
+}
+
+/// Ascending order of `Int`, `Float` (IEEE total order), `Str` and `Bool` values.
+fn cmp_values(a: &Value, b: &Value) -> std::cmp::Ordering {
+    match (a, b) {
+        (Value::Int(x), Value::Int(y)) => x.cmp(y),
+        (Value::Float(x), Value::Float(y)) => x.total_cmp(y),
+        (Value::Str(x), Value::Str(y)) => x.cmp(y),
+        (Value::Bool(x), Value::Bool(y)) => x.cmp(y),
+        _ => std::cmp::Ordering::Equal,
     }
 }

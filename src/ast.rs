@@ -1,10 +1,16 @@
+use crate::lexer::Comment;
 use crate::span::Span;
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct Program {
     pub module_name: Option<String>,
     pub imports: Vec<ImportDecl>,
     pub items: Vec<Item>,
+    /// Comments before the first item / after the last item (kept only for formatting).
+    pub header_comments: Vec<Comment>,
+    pub footer_comments: Vec<Comment>,
+    /// Display paths indexed by `Span::file` (empty for in-memory sources).
+    pub files: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -23,6 +29,27 @@ pub enum Item {
 }
 
 impl Item {
+    /// Comments written directly above the block.
+    pub fn leading_comments_mut(&mut self) -> &mut Vec<Comment> {
+        match self {
+            Item::Const(c) => &mut c.comments,
+            Item::Type(t) => &mut t.comments,
+            Item::Enum(e) => &mut e.comments,
+            Item::Fn(f) => &mut f.comments,
+            Item::Test(t) => &mut t.comments,
+        }
+    }
+
+    pub fn leading_comments(&self) -> &[Comment] {
+        match self {
+            Item::Const(c) => &c.comments,
+            Item::Type(t) => &t.comments,
+            Item::Enum(e) => &e.comments,
+            Item::Fn(f) => &f.comments,
+            Item::Test(t) => &t.comments,
+        }
+    }
+
     /// Deterministic semantic Block ID used by AI agents (`fn:name`, `type:Name`, `enum:Name`, `const:NAME`, `test:name`).
     pub fn block_id(&self) -> String {
         match self {
@@ -70,6 +97,7 @@ pub struct ConstDecl {
     pub name: String,
     pub ty: TypeExpr,
     pub value: Expr,
+    pub comments: Vec<Comment>,
     pub span: Span,
 }
 
@@ -78,6 +106,8 @@ pub struct TypeDecl {
     pub name: String,
     pub intent: Option<String>,
     pub fields: Vec<FieldDecl>,
+    pub comments: Vec<Comment>,
+    pub tail_comments: Vec<Comment>,
     pub span: Span,
 }
 
@@ -85,6 +115,7 @@ pub struct TypeDecl {
 pub struct FieldDecl {
     pub name: String,
     pub ty: TypeExpr,
+    pub comments: Vec<Comment>,
     pub span: Span,
 }
 
@@ -93,6 +124,8 @@ pub struct EnumDecl {
     pub name: String,
     pub intent: Option<String>,
     pub variants: Vec<VariantDecl>,
+    pub comments: Vec<Comment>,
+    pub tail_comments: Vec<Comment>,
     pub span: Span,
 }
 
@@ -100,6 +133,7 @@ pub struct EnumDecl {
 pub struct VariantDecl {
     pub name: String,
     pub fields: Vec<FieldDecl>,
+    pub comments: Vec<Comment>,
     pub span: Span,
 }
 
@@ -151,6 +185,7 @@ pub struct FnDecl {
     pub requires: Vec<RequireClause>,
     pub ensures: Vec<EnsureClause>,
     pub body: Vec<Stmt>,
+    pub comments: Vec<Comment>,
     pub span: Span,
 }
 
@@ -166,19 +201,24 @@ pub struct Param {
 pub struct RequireClause {
     pub cond: Expr,
     pub else_err: Option<Expr>,
+    pub comments: Vec<Comment>,
     pub span: Span,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct EnsureClause {
     pub cond: Expr,
+    pub comments: Vec<Comment>,
     pub span: Span,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct TestDecl {
     pub name: String,
+    /// Extra capabilities beyond the implicit `io`, `time`, `rand` of every test.
+    pub capabilities: Vec<Capability>,
     pub body: Vec<Stmt>,
+    pub comments: Vec<Comment>,
     pub span: Span,
 }
 
@@ -203,7 +243,17 @@ impl TypeExpr {
                 TypeExpr::Result(_, _) => format!("({})?", inner.display()),
                 _ => format!("{}?", inner.display()),
             },
-            TypeExpr::Result(ok, err) => format!("{} ! {}", ok.display(), err.display()),
+            TypeExpr::Result(ok, err) => {
+                let ok_s = match ok.as_ref() {
+                    TypeExpr::Result(_, _) => format!("({})", ok.display()),
+                    _ => ok.display(),
+                };
+                let err_s = match err.as_ref() {
+                    TypeExpr::Result(_, _) | TypeExpr::Option(_) => format!("({})", err.display()),
+                    _ => err.display(),
+                };
+                format!("{ok_s} ! {err_s}")
+            }
         }
     }
 }
@@ -215,6 +265,7 @@ pub enum AssignOp {
     SubAssign,
     MulAssign,
     DivAssign,
+    ModAssign,
 }
 
 impl AssignOp {
@@ -225,15 +276,21 @@ impl AssignOp {
             AssignOp::SubAssign => "-=",
             AssignOp::MulAssign => "*=",
             AssignOp::DivAssign => "/=",
+            AssignOp::ModAssign => "%=",
         }
     }
-}
 
-#[derive(Debug, Clone, PartialEq)]
-pub enum AssignTarget {
-    Var(String),
-    Field { base: String, field: String },
-    Index { base: String, index: Expr },
+    /// The arithmetic operator of a compound assignment (`None` for plain `=`).
+    pub fn bin_op(self) -> Option<BinOp> {
+        match self {
+            AssignOp::Assign => None,
+            AssignOp::AddAssign => Some(BinOp::Add),
+            AssignOp::SubAssign => Some(BinOp::Sub),
+            AssignOp::MulAssign => Some(BinOp::Mul),
+            AssignOp::DivAssign => Some(BinOp::Div),
+            AssignOp::ModAssign => Some(BinOp::Mod),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -246,7 +303,8 @@ pub enum Stmt {
         span: Span,
     },
     Assign {
-        target: AssignTarget,
+        /// A *place*: a mutable variable followed by any chain of `.field` / `[index]`.
+        target: Expr,
         op: AssignOp,
         value: Expr,
         span: Span,
@@ -287,6 +345,8 @@ pub enum Stmt {
     Break(Span),
     Continue(Span),
     Expr(Expr),
+    /// Formatting trivia; stripped before checking and execution.
+    Comment(Comment),
 }
 
 impl Stmt {
@@ -302,6 +362,7 @@ impl Stmt {
             | Stmt::Assert { span, .. } => *span,
             Stmt::Break(s) | Stmt::Continue(s) => *s,
             Stmt::Expr(e) => e.span,
+            Stmt::Comment(c) => c.span,
         }
     }
 }
@@ -315,6 +376,15 @@ pub struct Expr {
 impl Expr {
     pub fn new(kind: ExprKind, span: Span) -> Self {
         Self { kind, span }
+    }
+
+    /// Root variable of a place expression (`a`, `a.b`, `a.b[i].c` -> `a`).
+    pub fn place_root(&self) -> Option<&str> {
+        match &self.kind {
+            ExprKind::Ident(n) => Some(n),
+            ExprKind::Field { base, .. } | ExprKind::Index { base, .. } => base.place_root(),
+            _ => None,
+        }
     }
 }
 
@@ -399,6 +469,11 @@ pub enum PipeStage {
         body: Box<Expr>,
     },
     Find {
+        param: String,
+        body: Box<Expr>,
+    },
+    /// Stable ascending sort by a key: `xs |> sort_by(|x| x.score)`.
+    SortBy {
         param: String,
         body: Box<Expr>,
     },
@@ -514,4 +589,405 @@ pub enum ExprKind {
         lhs: Box<Expr>,
         stage: PipeStage,
     },
+}
+
+// ---- Generic traversal ----
+
+/// Calls `f` on every expression in `expr` (pre-order), including lambda bodies and match arms.
+pub fn walk_expr<'a>(expr: &'a Expr, f: &mut dyn FnMut(&'a Expr)) {
+    f(expr);
+    match &expr.kind {
+        ExprKind::UnitLit
+        | ExprKind::IntLit(_)
+        | ExprKind::FloatLit(_)
+        | ExprKind::BoolLit(_)
+        | ExprKind::StrLit(_)
+        | ExprKind::NoneLit
+        | ExprKind::Ident(_) => {}
+        ExprKind::InterpStr(parts) => {
+            for p in parts {
+                if let InterpPart::Expr(e) = p {
+                    walk_expr(e, f);
+                }
+            }
+        }
+        ExprKind::ListLit(es) => es.iter().for_each(|e| walk_expr(e, f)),
+        ExprKind::MapLit(kvs) => {
+            for (k, v) in kvs {
+                walk_expr(k, f);
+                walk_expr(v, f);
+            }
+        }
+        ExprKind::OkWrap(e)
+        | ExprKind::ErrWrap(e)
+        | ExprKind::SomeWrap(e)
+        | ExprKind::Unary { expr: e, .. }
+        | ExprKind::Try(e)
+        | ExprKind::Field { base: e, .. } => walk_expr(e, f),
+        ExprKind::Binary { lhs, rhs, .. } | ExprKind::Index { base: lhs, index: rhs } => {
+            walk_expr(lhs, f);
+            walk_expr(rhs, f);
+        }
+        ExprKind::StructInit { fields, .. } => fields.iter().for_each(|(_, e)| walk_expr(e, f)),
+        ExprKind::WithUpdate { base, updates } => {
+            walk_expr(base, f);
+            updates.iter().for_each(|(_, e)| walk_expr(e, f));
+        }
+        ExprKind::EnumInit { args, .. } => args.iter().for_each(|(_, e)| walk_expr(e, f)),
+        ExprKind::Call { args, .. } => args.iter().for_each(|a| walk_expr(&a.expr, f)),
+        ExprKind::IfExpr {
+            cond,
+            then_expr,
+            else_expr,
+        } => {
+            walk_expr(cond, f);
+            walk_expr(then_expr, f);
+            walk_expr(else_expr, f);
+        }
+        ExprKind::Match { scrutinee, arms } => {
+            walk_expr(scrutinee, f);
+            for arm in arms {
+                walk_stmts(&arm.body, f);
+            }
+        }
+        ExprKind::Pipe { lhs, stage } => {
+            walk_expr(lhs, f);
+            match stage {
+                PipeStage::Fold { init, body, .. } => {
+                    walk_expr(init, f);
+                    walk_expr(body, f);
+                }
+                PipeStage::Filter { body, .. }
+                | PipeStage::Map { body, .. }
+                | PipeStage::Any { body, .. }
+                | PipeStage::All { body, .. }
+                | PipeStage::Find { body, .. }
+                | PipeStage::SortBy { body, .. } => walk_expr(body, f),
+                PipeStage::Call { extra_args, .. } => {
+                    extra_args.iter().for_each(|a| walk_expr(&a.expr, f))
+                }
+            }
+        }
+    }
+}
+
+/// Calls `f` on every expression inside a statement list (pre-order).
+pub fn walk_stmts<'a>(stmts: &'a [Stmt], f: &mut dyn FnMut(&'a Expr)) {
+    for s in stmts {
+        match s {
+            Stmt::Let { value, .. } => walk_expr(value, f),
+            Stmt::Assign { target, value, .. } => {
+                walk_expr(target, f);
+                walk_expr(value, f);
+            }
+            Stmt::If {
+                branches,
+                else_body,
+                ..
+            } => {
+                for (c, b) in branches {
+                    walk_expr(c, f);
+                    walk_stmts(b, f);
+                }
+                if let Some(eb) = else_body {
+                    walk_stmts(eb, f);
+                }
+            }
+            Stmt::While { cond, body, .. } => {
+                walk_expr(cond, f);
+                walk_stmts(body, f);
+            }
+            Stmt::ForRange {
+                start, end, body, ..
+            } => {
+                walk_expr(start, f);
+                walk_expr(end, f);
+                walk_stmts(body, f);
+            }
+            Stmt::ForIn { iter, body, .. } => {
+                walk_expr(iter, f);
+                walk_stmts(body, f);
+            }
+            Stmt::Return { value, .. } => {
+                if let Some(v) = value {
+                    walk_expr(v, f);
+                }
+            }
+            Stmt::Assert { cond, message, .. } => {
+                walk_expr(cond, f);
+                if let Some(m) = message {
+                    walk_expr(m, f);
+                }
+            }
+            Stmt::Expr(e) => walk_expr(e, f),
+            Stmt::Break(_) | Stmt::Continue(_) | Stmt::Comment(_) => {}
+        }
+    }
+}
+
+/// Calls `f` on every statement in the list, including statements nested in blocks and match arms.
+pub fn walk_nested_stmts<'a>(stmts: &'a [Stmt], f: &mut dyn FnMut(&'a Stmt)) {
+    fn arms_of<'a>(e: &'a Expr, f: &mut dyn FnMut(&'a Stmt)) {
+        let mut bodies: Vec<&'a [Stmt]> = Vec::new();
+        collect_arm_bodies(e, &mut bodies);
+        for b in bodies {
+            walk_nested_stmts(b, f);
+        }
+    }
+    for s in stmts {
+        f(s);
+        match s {
+            Stmt::If {
+                branches,
+                else_body,
+                ..
+            } => {
+                for (c, b) in branches {
+                    arms_of(c, f);
+                    walk_nested_stmts(b, f);
+                }
+                if let Some(eb) = else_body {
+                    walk_nested_stmts(eb, f);
+                }
+            }
+            Stmt::While { cond, body, .. } => {
+                arms_of(cond, f);
+                walk_nested_stmts(body, f);
+            }
+            Stmt::ForRange {
+                start, end, body, ..
+            } => {
+                arms_of(start, f);
+                arms_of(end, f);
+                walk_nested_stmts(body, f);
+            }
+            Stmt::ForIn { iter, body, .. } => {
+                arms_of(iter, f);
+                walk_nested_stmts(body, f);
+            }
+            Stmt::Let { value, .. } => arms_of(value, f),
+            Stmt::Assign { target, value, .. } => {
+                arms_of(target, f);
+                arms_of(value, f);
+            }
+            Stmt::Return { value: Some(e), .. } | Stmt::Expr(e) => arms_of(e, f),
+            Stmt::Assert { cond, message, .. } => {
+                arms_of(cond, f);
+                if let Some(m) = message {
+                    arms_of(m, f);
+                }
+            }
+            Stmt::Return { value: None, .. }
+            | Stmt::Break(_)
+            | Stmt::Continue(_)
+            | Stmt::Comment(_) => {}
+        }
+    }
+}
+
+/// Outermost match-arm bodies inside `e` (nested ones are reached by recursing into each body).
+pub(crate) fn collect_arm_bodies<'a>(e: &'a Expr, out: &mut Vec<&'a [Stmt]>) {
+    // `walk_expr` also descends into arm bodies, so drop any match nested inside a collected one.
+    let mut found: Vec<(Span, &'a [Stmt])> = Vec::new();
+    walk_expr(e, &mut |x| {
+        if let ExprKind::Match { arms, .. } = &x.kind {
+            for arm in arms {
+                found.push((arm.span, &arm.body));
+            }
+        }
+    });
+    for (i, (sp, body)) in found.iter().enumerate() {
+        let nested = found.iter().enumerate().any(|(j, (o, _))| {
+            i != j && o.start <= sp.start && sp.end <= o.end && (o.start, o.end) != (sp.start, sp.end)
+        });
+        if !nested {
+            out.push(body);
+        }
+    }
+}
+
+/// Does this code assign to `name` (or any place inside it) or pass it `inout`?
+pub fn mutates_var(stmts: &[Stmt], name: &str) -> bool {
+    let mut hit = false;
+    walk_nested_stmts(stmts, &mut |s| {
+        if let Stmt::Assign { target, .. } = s {
+            hit |= target.place_root() == Some(name);
+        }
+    });
+    walk_stmts(stmts, &mut |e| hit |= passes_inout(e, name));
+    hit
+}
+
+pub fn expr_mutates_var(expr: &Expr, name: &str) -> bool {
+    let mut bodies = Vec::new();
+    collect_arm_bodies(expr, &mut bodies);
+    let mut hit = bodies.iter().any(|b| mutates_var(b, name));
+    walk_expr(expr, &mut |e| hit |= passes_inout(e, name));
+    hit
+}
+
+fn passes_inout(e: &Expr, name: &str) -> bool {
+    let args = match &e.kind {
+        ExprKind::Call { args, .. } => args,
+        ExprKind::Pipe {
+            stage: PipeStage::Call { extra_args, .. },
+            ..
+        } => extra_args,
+        _ => return false,
+    };
+    args.iter()
+        .any(|a| a.is_inout && a.expr.place_root() == Some(name))
+}
+
+/// Drops comment statements so that "last statement" always means the last *executable* statement.
+pub fn strip_comments(prog: &mut Program) {
+    prog.header_comments.clear();
+    prog.footer_comments.clear();
+    for item in &mut prog.items {
+        strip_item_comments(item);
+    }
+}
+
+pub fn strip_item_comments(item: &mut Item) {
+    item.leading_comments_mut().clear();
+    match item {
+        Item::Const(c) => strip_expr(&mut c.value),
+        Item::Type(t) => {
+            t.tail_comments.clear();
+            t.fields.iter_mut().for_each(|f| f.comments.clear());
+        }
+        Item::Enum(e) => {
+            e.tail_comments.clear();
+            e.variants.iter_mut().for_each(|v| v.comments.clear());
+        }
+        Item::Fn(f) => {
+            f.requires.iter_mut().for_each(|r| r.comments.clear());
+            f.ensures.iter_mut().for_each(|r| r.comments.clear());
+            strip_stmts(&mut f.body);
+        }
+        Item::Test(t) => strip_stmts(&mut t.body),
+    }
+}
+
+fn strip_stmts(stmts: &mut Vec<Stmt>) {
+    stmts.retain(|s| !matches!(s, Stmt::Comment(_)));
+    for s in stmts {
+        match s {
+            Stmt::Let { value, .. } => strip_expr(value),
+            Stmt::Assign { target, value, .. } => {
+                strip_expr(target);
+                strip_expr(value);
+            }
+            Stmt::If {
+                branches,
+                else_body,
+                ..
+            } => {
+                for (c, b) in branches {
+                    strip_expr(c);
+                    strip_stmts(b);
+                }
+                if let Some(eb) = else_body {
+                    strip_stmts(eb);
+                }
+            }
+            Stmt::While { cond, body, .. } => {
+                strip_expr(cond);
+                strip_stmts(body);
+            }
+            Stmt::ForRange {
+                start, end, body, ..
+            } => {
+                strip_expr(start);
+                strip_expr(end);
+                strip_stmts(body);
+            }
+            Stmt::ForIn { iter, body, .. } => {
+                strip_expr(iter);
+                strip_stmts(body);
+            }
+            Stmt::Return { value, .. } => {
+                if let Some(v) = value {
+                    strip_expr(v);
+                }
+            }
+            Stmt::Assert { cond, message, .. } => {
+                strip_expr(cond);
+                if let Some(m) = message {
+                    strip_expr(m);
+                }
+            }
+            Stmt::Expr(e) => strip_expr(e),
+            Stmt::Break(_) | Stmt::Continue(_) | Stmt::Comment(_) => {}
+        }
+    }
+}
+
+/// Comments can only hide inside `match` arms nested in an expression.
+fn strip_expr(e: &mut Expr) {
+    match &mut e.kind {
+        ExprKind::UnitLit
+        | ExprKind::IntLit(_)
+        | ExprKind::FloatLit(_)
+        | ExprKind::BoolLit(_)
+        | ExprKind::StrLit(_)
+        | ExprKind::InterpStr(_)
+        | ExprKind::NoneLit
+        | ExprKind::Ident(_) => {}
+        ExprKind::ListLit(es) => es.iter_mut().for_each(strip_expr),
+        ExprKind::MapLit(kvs) => {
+            for (k, v) in kvs {
+                strip_expr(k);
+                strip_expr(v);
+            }
+        }
+        ExprKind::OkWrap(x)
+        | ExprKind::ErrWrap(x)
+        | ExprKind::SomeWrap(x)
+        | ExprKind::Unary { expr: x, .. }
+        | ExprKind::Try(x)
+        | ExprKind::Field { base: x, .. } => strip_expr(x),
+        ExprKind::Binary { lhs, rhs, .. } | ExprKind::Index { base: lhs, index: rhs } => {
+            strip_expr(lhs);
+            strip_expr(rhs);
+        }
+        ExprKind::StructInit { fields, .. } => fields.iter_mut().for_each(|(_, x)| strip_expr(x)),
+        ExprKind::WithUpdate { base, updates } => {
+            strip_expr(base);
+            updates.iter_mut().for_each(|(_, x)| strip_expr(x));
+        }
+        ExprKind::EnumInit { args, .. } => args.iter_mut().for_each(|(_, x)| strip_expr(x)),
+        ExprKind::Call { args, .. } => args.iter_mut().for_each(|a| strip_expr(&mut a.expr)),
+        ExprKind::IfExpr {
+            cond,
+            then_expr,
+            else_expr,
+        } => {
+            strip_expr(cond);
+            strip_expr(then_expr);
+            strip_expr(else_expr);
+        }
+        ExprKind::Match { scrutinee, arms } => {
+            strip_expr(scrutinee);
+            arms.iter_mut().for_each(|a| strip_stmts(&mut a.body));
+        }
+        ExprKind::Pipe { lhs, stage } => {
+            strip_expr(lhs);
+            match stage {
+                PipeStage::Fold { init, body, .. } => {
+                    strip_expr(init);
+                    strip_expr(body);
+                }
+                PipeStage::Filter { body, .. }
+                | PipeStage::Map { body, .. }
+                | PipeStage::Any { body, .. }
+                | PipeStage::All { body, .. }
+                | PipeStage::Find { body, .. }
+                | PipeStage::SortBy { body, .. } => strip_expr(body),
+                PipeStage::Call { extra_args, .. } => {
+                    extra_args.iter_mut().for_each(|a| strip_expr(&mut a.expr))
+                }
+            }
+        }
+    }
 }
