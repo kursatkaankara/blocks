@@ -186,6 +186,8 @@ The report has one `next_action`. It says `ok` when no stage found a problem. Th
 
 ## 12. Repairs
 
+Editors can work on text that is not saved yet: `check`, `fix`, and `fmt` with `--stdin` read it from stdin as if it were stored at `FILE` and print the result (`fix --json` puts it under `text`).
+
 Mistakes with a single sensible correction carry it as an edit (`"auto_fix": true`). `blocks fix FILE` applies them to a file, and `blocks patch` applies them to the patch before verifying it and lists them under `applied_fixes`. They cover syntax from other languages (`&&`, `!x`, `;`, `{ }`, `f"{x}"`, `'text'`, `x++`, `let mut`, `def`, `xs.len()`, `x in xs`, `List<Int>`, `xs[1..3]`, `switch`, `Some`, `None`, `String`) and slips such as a missing `inout`, `let` for a variable that changes, `2` for `2.0`, or `Red` for `Color.Red`.
 
 Constructs that Blocks does not have, such as tuples, exceptions, or list comprehensions, are reported as `E_NOT_IN_BLOCKS` together with what to write instead. `tests/slips.txt` lists typical mistakes and what becomes of them.

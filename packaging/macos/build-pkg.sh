@@ -1,6 +1,7 @@
 #!/bin/bash
-# Builds dist/Blocks-macOS.pkg for Apple silicon and Intel. Runs on macOS and needs both Rust
-# targets: rustup target add aarch64-apple-darwin x86_64-apple-darwin
+# Builds dist/Blocks-macOS.pkg (the `blocks` command) and dist/Blocks-Editor-macOS.pkg for Apple
+# silicon and Intel. Runs on macOS and needs both Rust targets:
+# rustup target add aarch64-apple-darwin x86_64-apple-darwin
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
@@ -25,3 +26,13 @@ pkgbuild --root "$root" --install-location /usr/local/blocks --scripts packaging
     --identifier com.github.kursatkaankara.blocks --version "$version" "$work/component.pkg"
 productbuild --distribution packaging/macos/distribution.xml --resources packaging/macos/resources \
     --package-path "$work" --version "$version" dist/Blocks-macOS.pkg
+
+editor/build.sh "$root/bin/blocks" "$work/editor"
+pkgbuild --analyze --root "$work/editor" "$work/editor.plist"
+# Always into /Applications, even if there is a copy somewhere else or a newer one.
+plutil -replace 0.BundleIsRelocatable -bool NO "$work/editor.plist"
+plutil -replace 0.BundleIsVersionChecked -bool NO "$work/editor.plist"
+pkgbuild --root "$work/editor" --component-plist "$work/editor.plist" --install-location /Applications \
+    --scripts packaging/macos/editor-scripts --identifier com.github.kursatkaankara.blocks.editor --version "$version" "$work/editor.pkg"
+productbuild --distribution packaging/macos/editor-distribution.xml --resources packaging/macos/editor-resources \
+    --package-path "$work" --version "$version" dist/Blocks-Editor-macOS.pkg

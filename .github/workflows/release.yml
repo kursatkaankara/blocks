@@ -1,6 +1,7 @@
-# Tests every change on a Mac and builds the installer. On `main`, the release of the version in
-# Cargo.toml gets the new installer; a new version number starts a new release.
-name: macOS installer
+# Tests every change on a Mac and builds both installers: the `blocks` command and the editor. On
+# `main`, the release of the version in Cargo.toml gets the new ones; a new version number starts a
+# new release.
+name: macOS installers
 on:
   push:
     branches: ["**"]
@@ -13,7 +14,7 @@ concurrency:
   group: release-${{ github.ref }}
 
 jobs:
-  installer:
+  installers:
     runs-on: macos-latest
     timeout-minutes: 30
     steps:
@@ -22,19 +23,26 @@ jobs:
       - name: Test
         run: cargo test --locked
 
-      - name: Build the installer
+      - name: Build the installers
         run: |
           rustup target add aarch64-apple-darwin x86_64-apple-darwin
           packaging/macos/build-pkg.sh
 
       # A Mac without Rust: the installer has to bring it along.
-      - name: Install and try it
+      - name: Install and try the command
         run: packaging/macos/try-pkg.sh
+
+      - name: Install and try the editor
+        run: packaging/macos/try-editor.sh
+
+      # After the installation, which has to manage without what the tests tell macOS about .blk files.
+      - name: Test the editor
+        run: editor/test.sh target/aarch64-apple-darwin/release/blocks
 
       - uses: actions/upload-artifact@v7
         with:
           name: Blocks-macOS
-          path: dist/Blocks-macOS.pkg
+          path: dist/*.pkg
 
       - name: Publish
         if: github.ref == 'refs/heads/main'

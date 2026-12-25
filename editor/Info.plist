@@ -1,0 +1,46 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleName</key><string>Blocks Editor</string>
+    <key>CFBundleDisplayName</key><string>Blocks Editor</string>
+    <key>CFBundleIdentifier</key><string>com.github.kursatkaankara.blocks.editor</string>
+    <key>CFBundleExecutable</key><string>Blocks Editor</string>
+    <key>CFBundleIconFile</key><string>AppIcon</string>
+    <key>CFBundlePackageType</key><string>APPL</string>
+    <!-- build.sh fills in both versions. -->
+    <key>CFBundleShortVersionString</key><string>0</string>
+    <key>CFBundleVersion</key><string>0</string>
+    <key>CFBundleDevelopmentRegion</key><string>tr</string>
+    <key>CFBundleLocalizations</key><array><string>tr</string></array>
+    <key>LSMinimumSystemVersion</key><string>11.0</string>
+    <key>LSApplicationCategoryType</key><string>public.app-category.developer-tools</string>
+    <key>NSPrincipalClass</key><string>NSApplication</string>
+    <key>NSHighResolutionCapable</key><true/>
+    <key>NSSupportsAutomaticTermination</key><false/>
+    <key>NSDesktopFolderUsageDescription</key><string>Programların bu klasördeki dosyalarla çalışabilmesi için.</string>
+    <key>NSDocumentsFolderUsageDescription</key><string>Programların bu klasördeki dosyalarla çalışabilmesi için.</string>
+    <key>NSDownloadsFolderUsageDescription</key><string>Programların bu klasördeki dosyalarla çalışabilmesi için.</string>
+    <key>NSRemovableVolumesUsageDescription</key><string>Programların bu diskteki dosyalarla çalışabilmesi için.</string>
+    <key>UTExportedTypeDeclarations</key>
+    <array>
+        <dict>
+            <key>UTTypeIdentifier</key><string>com.github.kursatkaankara.blocks.source</string>
+            <key>UTTypeDescription</key><string>Blocks programı</string>
+            <key>UTTypeConformsTo</key><array><string>public.source-code</string></array>
+            <key>UTTypeTagSpecification</key>
+            <dict><key>public.filename-extension</key><array><string>blk</string></array></dict>
+        </dict>
+    </array>
+    <key>CFBundleDocumentTypes</key>
+    <array>
+        <dict>
+            <key>CFBundleTypeName</key><string>Blocks programı</string>
+            <key>CFBundleTypeRole</key><string>Editor</string>
+            <key>LSHandlerRank</key><string>Owner</string>
+            <key>LSItemContentTypes</key><array><string>com.github.kursatkaankara.blocks.source</string></array>
+            <key>NSDocumentClass</key><string>Document</string>
+        </dict>
+    </array>
+</dict>
+</plist>
