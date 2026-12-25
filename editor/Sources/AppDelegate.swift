@@ -64,6 +64,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             item("Blocks Editor Hakkında", #selector(NSApplication.orderFrontStandardAboutPanel(_:))),
             own("Yeni Sürüm Var mı?", #selector(openReleases)),
             line(),
+            own("Ayarlar…", #selector(showSettings)).with(key: ","),
+            line(),
             item("Blocks Editor'ü Gizle", #selector(NSApplication.hide(_:)), "h"),
             item("Diğerlerini Gizle", #selector(NSApplication.hideOtherApplications(_:)), "h", [.command, .option]),
             item("Tümünü Göster", #selector(NSApplication.unhideAllApplications(_:))),
@@ -128,6 +130,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             item("Biçimlendir", #selector(EditorController.formatProgram(_:)), "f", [.command, .shift]),
             line(),
             item("Derle…", #selector(EditorController.buildProgram(_:)), "b"),
+            line(),
+            item("Ajanı Aç", #selector(EditorController.openAgent(_:)), "j"),
         ])
 
         NSApp.windowsMenu = add("Pencere", [
@@ -176,6 +180,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func makeTextLarger() { Theme.size += 1 }
     @objc private func makeTextSmaller() { Theme.size -= 1 }
     @objc private func makeTextStandard() { Theme.size = Theme.standardSize }
+
+    @objc func showSettings() { Settings.shared.showWindow(nil) }
 
     @objc private func openSite() { NSWorkspace.shared.open(Self.site) }
 

@@ -63,7 +63,7 @@ func picture(_ window: NSWindow?, _ name: String) {
 /// If a window hangs, says where and gives up.
 var lastSection = "the start"
 Thread.detachNewThread {
-    Thread.sleep(forTimeInterval: 100)
+    Thread.sleep(forTimeInterval: 150)
     print("::error::hangs after \(lastSection)")
     let sample = Process()
     sample.executableURL = URL(fileURLWithPath: "/usr/bin/sample")
@@ -439,6 +439,93 @@ section("building") {
     run.standardOutput = pipe
     try run.run()
     equal(String(decoding: pipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self), "derlendi\n")
+    document.close()
+}
+
+section("the agent") {
+    let started = Agent.isOn
+    defer { Agent.isOn = started }
+    Agent.isOn = false
+    let (document, editor) = try open("Kürşat'ın dosyası.blk", "fn main()\nend\n")
+    func buttons() -> [String] { editor.window?.toolbar?.items.map(\.itemIdentifier.rawValue) ?? [] }
+    let menuItem = NSMenuItem(title: "", action: #selector(EditorController.openAgent(_:)), keyEquivalent: "")
+    check(!buttons().contains("agent") && !editor.validateMenuItem(menuItem), "the agent is off at first")
+
+    delegate.showSettings()
+    let settings = Settings.shared
+    equal(settings.agent.state, .off)
+    settings.agent.performClick(nil)
+    equal(Agent.isOn, true)
+    equal(buttons().last, "agent")
+    check(editor.validateMenuItem(menuItem), "the menu item works")
+    picture(settings.window, "12-settings")
+    picture(editor.window, "13-button")
+    settings.agent.performClick(nil)
+    check(!buttons().contains("agent"), "the button goes")
+    settings.agent.performClick(nil)
+    equal(buttons().filter { $0 == "agent" }.count, 1, "agent buttons")
+    settings.close()
+
+    // The script, with a program in place of Claude Code that writes down how it was started.
+    let bin = folder.appendingPathComponent("bin"), log = folder.appendingPathComponent("log")
+    try FileManager.default.createDirectory(at: bin, withIntermediateDirectories: true)
+    func standIn(at url: URL, then more: String) throws {
+        let text = "#!/bin/bash\n{ pwd; printf '%s\\n' \"$@\"; } > \(Agent.quoted(log.path + ".new"))\n"
+            + "mv \(Agent.quoted(log.path + ".new")) \(Agent.quoted(log.path))\n" + more
+        try text.write(to: url, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: url.path)
+    }
+    func checkLog() throws {
+        let lines = try String(contentsOf: log, encoding: .utf8).components(separatedBy: "\n")
+        equal(URL(fileURLWithPath: lines[0]).lastPathComponent, folder.lastPathComponent, "the folder")
+        equal(lines[1], "--mcp-config")
+        let server = try JSONSerialization.jsonObject(with: Data(lines[2].utf8)) as? [String: [String: [String: Any]]]
+        equal(server?["mcpServers"]?["blocks"]?["command"] as? String, Compiler.url.path)
+        check(lines.contains { $0.contains("`Kürşat'ın dosyası.blk` open there") }, "the agent knows the open file")
+    }
+    try standIn(at: bin.appendingPathComponent("claude"), then: "")
+    let command = folder.appendingPathComponent("Ajan.command"), note = folder.appendingPathComponent("not 'defteri'")
+    try Agent.script(for: document.fileURL!, note: note, frame: NSRect(x: 1, y: 2, width: 3, height: 4))
+        .write(to: command, atomically: true, encoding: .utf8)
+    let run = Process(), output = Pipe()
+    run.executableURL = URL(fileURLWithPath: "/bin/bash")
+    run.arguments = [command.path]
+    run.environment = ["PATH": bin.path + ":/usr/bin:/bin", "HOME": folder.path, "TERM": "xterm"]
+    run.standardOutput = output
+    try run.run()
+    let printed = String(decoding: output.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+    run.waitUntilExit()
+    equal(run.terminationStatus, 0, "the script")
+    check(printed.hasPrefix("\u{1b}[3;1;2t\u{1b}[4;4;3t"), "the window moves")
+    equal(try String(contentsOf: note, encoding: .utf8), "\(run.processIdentifier)\n", "the process")
+    check(!FileManager.default.fileExists(atPath: command.path), "the script removes itself")
+    try checkLog()
+
+    // In Terminal, where only a throwaway Mac gets the stand-in.
+    if ProcessInfo.processInfo.environment["CI"] == "true" {
+        let home = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".local/bin")
+        try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
+        try FileManager.default.removeItem(at: log)
+        try standIn(at: home.appendingPathComponent("claude"), then: "echo burada; exec sleep 60\n")
+        editor.openAgent(nil)
+        wait("the agent in Terminal", seconds: 30) { FileManager.default.fileExists(atPath: log.path) }
+        try checkLog()
+        turn(1)
+        picture(nil, "14-terminal")
+        let free = editor.window!.screen!.visibleFrame
+        if free.width >= 1100 {
+            check(editor.window!.frame.maxX <= free.maxX - 480, "the editor makes room")
+            let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] ?? []
+            let terminal = windows.first { $0[kCGWindowOwnerName as String] as? String == "Terminal" && $0[kCGWindowLayer as String] as? Int == 0 }
+            let bounds = terminal?[kCGWindowBounds as String] as? [String: CGFloat] ?? [:]
+            check((bounds["X"] ?? 0) >= editor.window!.frame.maxX - 20, "Terminal is beside the editor: \(bounds)")
+        }
+        try FileManager.default.removeItem(at: log)
+        editor.openAgent(nil)
+        turn(3)
+        check(!FileManager.default.fileExists(atPath: log.path), "one agent for a folder is enough")
+        try FileManager.default.removeItem(at: home.appendingPathComponent("claude"))
+    }
     document.close()
 }
 

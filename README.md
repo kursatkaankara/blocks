@@ -133,6 +133,9 @@ Uygulamalar klasöründe **Blocks Editor** olarak durur, `.blk` dosyaları çift
 | Onar | ⇧⌘E | Tek bir doğru karşılığı olan hataları düzeltir. |
 | Biçimlendir | ⇧⌘F | Kodu standart biçime getirir. |
 | Derle | ⌘B | Tek başına çalışan bir program oluşturur; bunun için Rust gerekir (aşağıdaki paket kurar). |
+| Ajan | ⌘J | Yapay zekâ ajanını açar. **Ayarlar**'dan (⌘,) açılıp kapatılır, başlangıçta kapalıdır. |
+
+**Yapay zekâ ile kodlama:** Ajan düğmesi, Mac'inde kurulu olan [Claude Code](https://code.claude.com/docs/en/setup)'u editörün yanındaki bir Terminal penceresinde, dosyanın klasöründe başlatır. Ne istediğini oraya yazarsın; değişiklikler editörde hemen görünür. Ajan, dili ve editörün içindeki derleyiciyi hazır bilir: kılavuzu okur, kodu testleriyle yazar ve doğrular. Girişi Claude Code kendisi, kendi hesabınla yapar; editör hesap bilgilerini görmez. Klasöre güvenip güvenmediğini ve hangi değişikliklere izin verdiğini de o sorar.
 
 Kod yazarken hatalar hemen işaretlenir, bloklar girintisi ve `end` satırıyla birlikte açılır. Bir yapay zekâ ajanı aynı dosyayı değiştirirse, sende kaydedilmemiş değişiklik yoksa pencere yeni hâlini gösterir. Kaldırmak için uygulamayı Çöp Sepeti'ne taşı.
 

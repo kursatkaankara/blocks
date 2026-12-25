@@ -21,7 +21,7 @@ use blocks_lang::span::SourceMap;
 use blocks_lang::verify::{fuzz_json, verify_module, verify_path, Report, VerifyOptions};
 
 const USAGE: &str = "\
-Blocks (`blocks`) v0.4.0 — a small, strict, compiled language built for AI edit loops
+Blocks (`blocks`) v0.5.0 — a small, strict, compiled language built for AI edit loops
 
 USAGE:
   blocks run <file.blk> [--native] [--deny <cap>] [-- <args...>]
