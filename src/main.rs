@@ -187,7 +187,11 @@ fn cli() {
     };
     match cmd.as_str() {
         "--help" | "-h" | "help" => out(&format!("{USAGE}\n")),
-        "--version" | "-V" => out(concat!("blocks ", env!("CARGO_PKG_VERSION"), "\n")),
+        "--version" | "-V" => {
+            // Released builds name the commit they were made from.
+            let build = option_env!("BLOCKS_BUILD").map(|b| format!(" ({b})")).unwrap_or_default();
+            out(&format!("blocks {}{build}\n", env!("CARGO_PKG_VERSION")))
+        }
         "check" => cmd_check(rest),
         "run" => cmd_run(rest),
         "build" => cmd_build(rest),

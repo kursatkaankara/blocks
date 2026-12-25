@@ -1,0 +1,43 @@
+# Tests every change on a Mac and builds the installer. On `main`, the release of the version in
+# Cargo.toml gets the new installer; a new version number starts a new release.
+name: macOS installer
+on:
+  push:
+    branches: ["**"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+
+jobs:
+  installer:
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Test
+        run: cargo test --locked
+
+      - name: Build the installer
+        run: |
+          rustup target add aarch64-apple-darwin x86_64-apple-darwin
+          packaging/macos/build-pkg.sh
+
+      # A Mac without Rust: the installer has to bring it along.
+      - name: Install and try it
+        run: packaging/macos/try-pkg.sh
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: Blocks-macOS
+          path: dist/Blocks-macOS.pkg
+
+      - name: Publish
+        if: github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: packaging/macos/publish.sh

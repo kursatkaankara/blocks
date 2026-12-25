@@ -1,0 +1,44 @@
+#!/bin/bash
+# Runs as root once the files are in place: puts `blocks` on the PATH and installs what native
+# builds need. A problem here never fails the installation, because everything except
+# `blocks build` and `blocks run --native` works without it.
+
+export PATH=/usr/bin:/bin:/usr/sbin:/sbin
+log() { echo "blocks: $*"; }
+
+mkdir -p /usr/local/bin
+ln -sf /usr/local/blocks/bin/blocks /usr/local/bin/blocks
+
+# The person at the screen, not root, owns the Rust toolchain.
+user=$(stat -f %Su /dev/console)
+if [ -z "$user" ] || [ "$user" = root ] || [ "$user" = _mbsetupuser ]; then
+    user=${SUDO_USER:-}
+fi
+if [ -z "$user" ] || [ "$user" = root ]; then
+    log "nobody is logged in; Rust was not installed (see https://rustup.rs)"
+    exit 0
+fi
+home=$(dscl . -read "/Users/$user" NFSHomeDirectory | sed 's/^NFSHomeDirectory: *//')
+as_user() { launchctl asuser "$(id -u "$user")" sudo -u "$user" -H "$@"; }
+
+if [ -x "$home/.cargo/bin/rustc" ] || [ -x /opt/homebrew/bin/rustc ] || [ -x /usr/local/bin/rustc ]; then
+    log "Rust is already installed"
+else
+    log "installing Rust for $user"
+    # `blocks` finds the toolchain by itself, so the shell profile stays as it is.
+    if as_user /bin/bash -c 'set -o pipefail; cd "$HOME" && curl --proto "=https" --tlsv1.2 -sSf --retry 3 https://sh.rustup.rs | sh -s -- -y --quiet --profile minimal --no-modify-path'; then
+        log "Rust is installed"
+    else
+        log "Rust could not be installed; run this installer again when online, or see https://rustup.rs"
+    fi
+fi
+
+if xcode-select -p >/dev/null 2>&1; then
+    log "Apple's command line tools are already installed"
+else
+    # Opens Apple's own dialog; the download goes on after this installer has finished.
+    log "asking for Apple's command line tools"
+    as_user xcode-select --install || log "run \`xcode-select --install\` in the Terminal"
+fi
+
+exit 0

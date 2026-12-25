@@ -115,6 +115,20 @@ Ayrıntılar: [docs/SPEC.md](docs/SPEC.md). Ajan talimatları: [AGENTS.md](AGENT
 
 ## Kurulum ve Kullanım
 
+### Mac
+
+Terminal'e yapıştır; Mac parolanı sorar:
+
+```bash
+curl -fL -o /tmp/Blocks.pkg https://github.com/kursatkaankara/blocks/releases/latest/download/Blocks-macOS.pkg && sudo installer -pkg /tmp/Blocks.pkg -target /
+```
+
+Paketi [Releases](https://github.com/kursatkaankara/blocks/releases/latest) sayfasından indirip çift tıklayarak da kurabilirsin. Apple'a kayıtlı bir geliştirici kimliğiyle imzalı olmadığı için macOS ilk açılışta engeller: uyarıyı kapat, **Sistem Ayarları → Gizlilik ve Güvenlik** sayfasındaki **Yine de Aç** düğmesine bas.
+
+Kurulum `blocks` komutunu ve yerel derleme için gerekenleri (yüklü değilse Rust ve Apple komut satırı araçları) kurar. Paket, `main` dalındaki her değişiklikte GitHub tarafından yeniden oluşturulur; güncellemek için aynı adımları tekrarla. Daha önce `cargo install` ile kurduysan eski komut öne geçebilir; onu `cargo uninstall blocks-lang` ile kaldır. Blocks'u tamamen kaldırmak için: `sudo rm -rf /usr/local/blocks /usr/local/bin/blocks`.
+
+### Kaynaktan
+
 `cargo build --release` yeterlidir; harici bağımlılık yoktur. `build` ve `run --native` için `rustc` gerekir.
 
 ```bash
@@ -172,3 +186,4 @@ Blocks'un Rust'tan yavaş kalmasının nedeni her tam sayı işleminde taşma de
 | `src/agent.rs`, `src/fmt.rs`, `src/guide.md` | `map`, `inspect`, `audit`; biçimlendirici; dil kılavuzu |
 | `tests/` | Hata sınıfları, tipik yazım hataları (`slips.txt`), biçimlendirme, ajan döngüsü ve VM ile yerel derlemenin eşdeğerliği |
 | `examples/`, `benchmarks/` | Örnekler ve hız karşılaştırması |
+| `packaging/macos/`, `.github/workflows/` | Mac kurulum paketi ve her değişiklikte yeniden oluşturulması |
