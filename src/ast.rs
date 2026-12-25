@@ -11,6 +11,8 @@ pub struct Program {
     pub footer_comments: Vec<Comment>,
     /// Display paths indexed by `Span::file` (empty for in-memory sources).
     pub files: Vec<String>,
+    /// Every type written by name, and where (for repairs; `TypeExpr` itself has no spans).
+    pub type_refs: Vec<(String, Span)>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -106,6 +108,8 @@ pub struct TypeDecl {
     pub name: String,
     pub intent: Option<String>,
     pub fields: Vec<FieldDecl>,
+    /// Conditions over the fields that hold for every value of the type.
+    pub invariants: Vec<EnsureClause>,
     pub comments: Vec<Comment>,
     pub tail_comments: Vec<Comment>,
     pub span: Span,
@@ -149,6 +153,16 @@ pub enum Capability {
 }
 
 impl Capability {
+    pub const ALL: [Capability; 7] = [
+        Capability::Io,
+        Capability::FsRead,
+        Capability::FsWrite,
+        Capability::Env,
+        Capability::Time,
+        Capability::Rand,
+        Capability::Net,
+    ];
+
     pub fn as_str(self) -> &'static str {
         match self {
             Capability::Io => "io",
@@ -178,6 +192,8 @@ impl Capability {
 #[derive(Debug, Clone, PartialEq)]
 pub struct FnDecl {
     pub name: String,
+    /// `fn first[T](...)`: names standing for any type.
+    pub type_params: Vec<String>,
     pub params: Vec<Param>,
     pub ret_ty: TypeExpr,
     pub capabilities: Vec<Capability>,
@@ -215,8 +231,10 @@ pub struct EnsureClause {
 #[derive(Debug, Clone, PartialEq)]
 pub struct TestDecl {
     pub name: String,
-    /// Extra capabilities beyond the implicit `io`, `time`, `rand` of every test.
-    pub capabilities: Vec<Capability>,
+    /// `test "..." for xs: List[Int]`: the body must hold for every value of these types.
+    pub params: Vec<Param>,
+    /// Generated values that break one of these are skipped.
+    pub requires: Vec<RequireClause>,
     pub body: Vec<Stmt>,
     pub comments: Vec<Comment>,
     pub span: Span,
@@ -439,6 +457,8 @@ impl BinOp {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct CallArg {
+    /// `f(name: value)`; must match the parameter at this position.
+    pub name: Option<String>,
     pub is_inout: bool,
     pub expr: Expr,
     pub span: Span,
@@ -486,6 +506,8 @@ pub enum PipeStage {
 #[derive(Debug, Clone, PartialEq)]
 pub struct MatchArm {
     pub pattern: Pattern,
+    /// `case pattern if guard => ...`
+    pub guard: Option<Expr>,
     pub body: Vec<Stmt>,
     pub span: Span,
 }
@@ -498,15 +520,17 @@ pub enum Pattern {
     BoolLit(bool, Span),
     StrLit(String, Span),
     NoneLit(Span),
-    Some(String, Span),
-    Ok(String, Span),
-    Err(String, Span),
+    Some(Box<Pattern>, Span),
+    Ok(Box<Pattern>, Span),
+    Err(Box<Pattern>, Span),
     EnumVariant {
         enum_name: String,
         variant: String,
-        bindings: Vec<String>,
+        args: Vec<Pattern>,
         span: Span,
     },
+    /// `a | b`: alternatives without variables.
+    Or(Vec<Pattern>, Span),
 }
 
 impl Pattern {
@@ -521,8 +545,33 @@ impl Pattern {
             | Pattern::Some(_, s)
             | Pattern::Ok(_, s)
             | Pattern::Err(_, s)
+            | Pattern::Or(_, s)
             | Pattern::EnumVariant { span: s, .. } => *s,
         }
+    }
+
+    pub fn children(&self) -> &[Pattern] {
+        match self {
+            Pattern::Some(p, _) | Pattern::Ok(p, _) | Pattern::Err(p, _) => std::slice::from_ref(p),
+            Pattern::EnumVariant { args: ps, .. } | Pattern::Or(ps, _) => ps,
+            _ => &[],
+        }
+    }
+
+    /// Calls `f` on this pattern and everything nested in it.
+    pub fn walk<'a>(&'a self, f: &mut dyn FnMut(&'a Pattern)) {
+        f(self);
+        self.children().iter().for_each(|p| p.walk(f));
+    }
+
+    /// Matches every value (whether or not it names it).
+    pub fn is_catch_all(&self) -> bool {
+        matches!(self, Pattern::Wildcard(_) | Pattern::Bind(_, _))
+    }
+
+    /// One constructor or literal deep: maps directly to a pattern of the native backend.
+    pub fn is_flat(&self) -> bool {
+        !matches!(self, Pattern::Or(_, _)) && self.children().iter().all(Pattern::is_catch_all)
     }
 }
 
@@ -647,6 +696,9 @@ pub fn walk_expr<'a>(expr: &'a Expr, f: &mut dyn FnMut(&'a Expr)) {
         ExprKind::Match { scrutinee, arms } => {
             walk_expr(scrutinee, f);
             for arm in arms {
+                if let Some(g) = &arm.guard {
+                    walk_expr(g, f);
+                }
                 walk_stmts(&arm.body, f);
             }
         }
@@ -855,6 +907,7 @@ pub fn strip_item_comments(item: &mut Item) {
         Item::Type(t) => {
             t.tail_comments.clear();
             t.fields.iter_mut().for_each(|f| f.comments.clear());
+            t.invariants.iter_mut().for_each(|i| i.comments.clear());
         }
         Item::Enum(e) => {
             e.tail_comments.clear();
@@ -865,18 +918,45 @@ pub fn strip_item_comments(item: &mut Item) {
             f.ensures.iter_mut().for_each(|r| r.comments.clear());
             strip_stmts(&mut f.body);
         }
-        Item::Test(t) => strip_stmts(&mut t.body),
+        Item::Test(t) => {
+            t.requires.iter_mut().for_each(|r| r.comments.clear());
+            strip_stmts(&mut t.body);
+        }
     }
 }
 
+/// Drops comments in statements, including those in `match` arms nested in an expression.
 fn strip_stmts(stmts: &mut Vec<Stmt>) {
-    stmts.retain(|s| !matches!(s, Stmt::Comment(_)));
+    edit_stmts(stmts, &mut |n| {
+        if let Node::Stmts(ss) = n {
+            ss.retain(|s| !matches!(s, Stmt::Comment(_)));
+        }
+    });
+}
+
+fn strip_expr(e: &mut Expr) {
+    edit_expr(e, &mut |n| {
+        if let Node::Stmts(ss) = n {
+            ss.retain(|s| !matches!(s, Stmt::Comment(_)));
+        }
+    });
+}
+
+/// What `edit_stmts` hands out.
+pub enum Node<'n> {
+    Stmts(&'n mut Vec<Stmt>),
+    Expr(&'n mut Expr),
+}
+
+/// Calls `f` on every statement list and expression, outermost first, before descending into it.
+pub fn edit_stmts(stmts: &mut Vec<Stmt>, f: &mut dyn FnMut(Node)) {
+    f(Node::Stmts(stmts));
     for s in stmts {
         match s {
-            Stmt::Let { value, .. } => strip_expr(value),
+            Stmt::Let { value, .. } => edit_expr(value, f),
             Stmt::Assign { target, value, .. } => {
-                strip_expr(target);
-                strip_expr(value);
+                edit_expr(target, f);
+                edit_expr(value, f);
             }
             Stmt::If {
                 branches,
@@ -884,61 +964,67 @@ fn strip_stmts(stmts: &mut Vec<Stmt>) {
                 ..
             } => {
                 for (c, b) in branches {
-                    strip_expr(c);
-                    strip_stmts(b);
+                    edit_expr(c, f);
+                    edit_stmts(b, f);
                 }
                 if let Some(eb) = else_body {
-                    strip_stmts(eb);
+                    edit_stmts(eb, f);
                 }
             }
             Stmt::While { cond, body, .. } => {
-                strip_expr(cond);
-                strip_stmts(body);
+                edit_expr(cond, f);
+                edit_stmts(body, f);
             }
             Stmt::ForRange {
                 start, end, body, ..
             } => {
-                strip_expr(start);
-                strip_expr(end);
-                strip_stmts(body);
+                edit_expr(start, f);
+                edit_expr(end, f);
+                edit_stmts(body, f);
             }
             Stmt::ForIn { iter, body, .. } => {
-                strip_expr(iter);
-                strip_stmts(body);
+                edit_expr(iter, f);
+                edit_stmts(body, f);
             }
             Stmt::Return { value, .. } => {
                 if let Some(v) = value {
-                    strip_expr(v);
+                    edit_expr(v, f);
                 }
             }
             Stmt::Assert { cond, message, .. } => {
-                strip_expr(cond);
+                edit_expr(cond, f);
                 if let Some(m) = message {
-                    strip_expr(m);
+                    edit_expr(m, f);
                 }
             }
-            Stmt::Expr(e) => strip_expr(e),
+            Stmt::Expr(e) => edit_expr(e, f),
             Stmt::Break(_) | Stmt::Continue(_) | Stmt::Comment(_) => {}
         }
     }
 }
 
-/// Comments can only hide inside `match` arms nested in an expression.
-fn strip_expr(e: &mut Expr) {
+pub fn edit_expr(e: &mut Expr, f: &mut dyn FnMut(Node)) {
+    f(Node::Expr(e));
     match &mut e.kind {
         ExprKind::UnitLit
         | ExprKind::IntLit(_)
         | ExprKind::FloatLit(_)
         | ExprKind::BoolLit(_)
         | ExprKind::StrLit(_)
-        | ExprKind::InterpStr(_)
         | ExprKind::NoneLit
         | ExprKind::Ident(_) => {}
-        ExprKind::ListLit(es) => es.iter_mut().for_each(strip_expr),
+        ExprKind::InterpStr(parts) => {
+            for p in parts {
+                if let InterpPart::Expr(x) = p {
+                    edit_expr(x, f);
+                }
+            }
+        }
+        ExprKind::ListLit(es) => es.iter_mut().for_each(|x| edit_expr(x, f)),
         ExprKind::MapLit(kvs) => {
             for (k, v) in kvs {
-                strip_expr(k);
-                strip_expr(v);
+                edit_expr(k, f);
+                edit_expr(v, f);
             }
         }
         ExprKind::OkWrap(x)
@@ -946,46 +1032,51 @@ fn strip_expr(e: &mut Expr) {
         | ExprKind::SomeWrap(x)
         | ExprKind::Unary { expr: x, .. }
         | ExprKind::Try(x)
-        | ExprKind::Field { base: x, .. } => strip_expr(x),
+        | ExprKind::Field { base: x, .. } => edit_expr(x, f),
         ExprKind::Binary { lhs, rhs, .. } | ExprKind::Index { base: lhs, index: rhs } => {
-            strip_expr(lhs);
-            strip_expr(rhs);
+            edit_expr(lhs, f);
+            edit_expr(rhs, f);
         }
-        ExprKind::StructInit { fields, .. } => fields.iter_mut().for_each(|(_, x)| strip_expr(x)),
+        ExprKind::StructInit { fields, .. } => fields.iter_mut().for_each(|(_, x)| edit_expr(x, f)),
         ExprKind::WithUpdate { base, updates } => {
-            strip_expr(base);
-            updates.iter_mut().for_each(|(_, x)| strip_expr(x));
+            edit_expr(base, f);
+            updates.iter_mut().for_each(|(_, x)| edit_expr(x, f));
         }
-        ExprKind::EnumInit { args, .. } => args.iter_mut().for_each(|(_, x)| strip_expr(x)),
-        ExprKind::Call { args, .. } => args.iter_mut().for_each(|a| strip_expr(&mut a.expr)),
+        ExprKind::EnumInit { args, .. } => args.iter_mut().for_each(|(_, x)| edit_expr(x, f)),
+        ExprKind::Call { args, .. } => args.iter_mut().for_each(|a| edit_expr(&mut a.expr, f)),
         ExprKind::IfExpr {
             cond,
             then_expr,
             else_expr,
         } => {
-            strip_expr(cond);
-            strip_expr(then_expr);
-            strip_expr(else_expr);
+            edit_expr(cond, f);
+            edit_expr(then_expr, f);
+            edit_expr(else_expr, f);
         }
         ExprKind::Match { scrutinee, arms } => {
-            strip_expr(scrutinee);
-            arms.iter_mut().for_each(|a| strip_stmts(&mut a.body));
+            edit_expr(scrutinee, f);
+            for a in arms {
+                if let Some(g) = &mut a.guard {
+                    edit_expr(g, f);
+                }
+                edit_stmts(&mut a.body, f);
+            }
         }
         ExprKind::Pipe { lhs, stage } => {
-            strip_expr(lhs);
+            edit_expr(lhs, f);
             match stage {
                 PipeStage::Fold { init, body, .. } => {
-                    strip_expr(init);
-                    strip_expr(body);
+                    edit_expr(init, f);
+                    edit_expr(body, f);
                 }
                 PipeStage::Filter { body, .. }
                 | PipeStage::Map { body, .. }
                 | PipeStage::Any { body, .. }
                 | PipeStage::All { body, .. }
                 | PipeStage::Find { body, .. }
-                | PipeStage::SortBy { body, .. } => strip_expr(body),
+                | PipeStage::SortBy { body, .. } => edit_expr(body, f),
                 PipeStage::Call { extra_args, .. } => {
-                    extra_args.iter_mut().for_each(|a| strip_expr(&mut a.expr))
+                    extra_args.iter_mut().for_each(|a| edit_expr(&mut a.expr, f))
                 }
             }
         }

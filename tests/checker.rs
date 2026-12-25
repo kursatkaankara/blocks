@@ -26,7 +26,7 @@ fn silent_failures_of_the_first_version_are_errors() {
         ),
         // A bare variant name used to match everything.
         (
-            &["E_NON_EXHAUSTIVE_MATCH", "E_PATTERN_BIND_VARIANT"],
+            &["E_PATTERN_BIND_VARIANT"],
             "enum C\n    Red\nend\nfn f(c: C) -> Int\n    match c\n        case Red => 1\n    end\nend",
         ),
         // Errors used to vanish when a result was ignored.
@@ -58,7 +58,6 @@ fn names_and_structure() {
         (&["E_EXTRA_END"], "fn f()\nend\nend"),
         (&["E_CMP_CHAIN"], "fn f(x: Int) -> Bool\n    return 0 < x < 5\nend"),
         (&["E_METHOD_CALL"], "fn f(xs: List[Int]) -> Int\n    return xs.len()\nend"),
-        (&["E_PATTERN_NESTED"], "fn f(x: Int?) -> Int\n    match x\n        case some(1) => 1\n        case _ => 2\n    end\nend"),
         (&["E_PARSE_GENERIC"], "fn f(x: Option[Int])\nend"),
         (&["E_PARSE_TERNARY"], "fn f(x: Bool) -> Int\n    return x ? 1 : 2\nend"),
     ]);
@@ -130,4 +129,62 @@ end
     );
     assert_eq!(out.unwrap(), "#{\"k\": [1]} some(2) [[], [1]] 1\n");
     assert_eq!(codes("fn f() -> Int\n    let xs = []\n    return len(xs)\nend"), ["E_TYPE_ANNOTATION_NEEDED"]);
+}
+
+#[test]
+fn matches_are_checked_through_nested_patterns() {
+    let with = |arms: &str| {
+        format!(
+            "enum Tok\n    Num(n: Int)\n    Op(s: Str)\nend\nfn f(t: Tok?) -> Int\n    match t\n{arms}    end\nend"
+        )
+    };
+    let missing = |arms: &str| {
+        let errors = compile(&with(arms)).expect_err(arms);
+        assert_eq!(errors[0].code, "E_NON_EXHAUSTIVE_MATCH", "{arms}");
+        errors[0].message.clone()
+    };
+    compile(&with("        case some(Tok.Num(0 | 1)) => 1\n        case some(Tok.Num(n)) => n\n        case some(Tok.Op(_)) | none => 2\n")).unwrap();
+    let m = missing("        case some(Tok.Num(n)) => n\n        case none => 2\n");
+    assert!(m.contains("some(Tok.Op(s))"), "{m}");
+    // A guard may fail, so its arm does not count.
+    let m = missing("        case some(Tok.Num(n)) if n > 0 => n\n        case some(Tok.Op(_)) => 1\n        case none => 2\n");
+    assert!(m.contains("some(Tok.Num(n))"), "{m}");
+    check_all(&[
+        (&["E_UNREACHABLE_ARM"], &with("        case none => 1\n        case some(_) => 2\n        case some(Tok.Num(3)) => 3\n")),
+        (&["E_PATTERN_OR_BIND"], &with("        case some(Tok.Num(n)) | none => 1\n        case _ => 2\n")),
+    ]);
+}
+
+#[test]
+fn generic_functions_know_nothing_about_their_types() {
+    compile("fn first[T](xs: List[T]) -> T?\n    get(xs, 0)\nend\nfn f() -> Int\n    unwrap_or(first([1]), 0) + len(unwrap_or(first([\"a\"]), \"\"))\nend").unwrap();
+    check_all(&[
+        (&["E_BIN_OP"], "fn f[T](a: T) -> T\n    a + a\nend"),
+        (&["E_TYPE_PARAM"], "fn f[T](a: Int) -> List[T]\n    []\nend"),
+        (&["E_TYPE_MISMATCH"], "fn same[T](a: T, b: T) -> Bool\n    a == b\nend\nfn f() -> Bool\n    same(1, \"a\")\nend"),
+        (&["E_MAP_KEY_TYPE"], "fn ks[K, V](m: Map[K, V]) -> List[K]\n    map_keys(m)\nend\nfn f(m: Map[Float, Int]) -> Int\n    len(ks(m))\nend"),
+    ]);
+}
+
+#[test]
+fn arguments_in_the_wrong_order_are_noticed() {
+    let area = "fn sub(width: Int, height: Int) -> Int\n    width - height\nend\n";
+    let with = |body: &str| format!("{area}fn f(width: Int, height: Int) -> Int\n    {body}\nend");
+    check_all(&[
+        (&[], &with("sub(width, height)")),
+        (&["E_SWAPPED_ARGS"], &with("sub(height, width)")),
+        (&[], &with("sub(width: height, height: width)")),
+        (&["E_NAMED_ARGS", "E_NAMED_ARGS"], &with("sub(height: height, width: width)")),
+        (&["E_NAMED_ARGS"], &with("sub(width, depth: height)")),
+    ]);
+}
+
+#[test]
+fn the_simulated_world_belongs_to_tests() {
+    check_all(&[
+        (&["E_TEST_ONLY"], "fn f()\n    given_time(5)\nend"),
+        (&["E_TEST_USES"], "test \"t\" uses io\n    println(1)\nend"),
+        (&["E_TEST_REQUIRE"], "test \"t\"\n    require 1 > 0\n    assert true\nend"),
+        (&["E_NAME_CASE"], "type point\n    x: Int\nend"),
+    ]);
 }

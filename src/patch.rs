@@ -10,6 +10,7 @@ use std::path::Path;
 use crate::agent::{resolve_block, Failure, Module};
 use crate::ast::*;
 use crate::diag::Diagnostic;
+use crate::fix::{repair, AppliedFix};
 use crate::fmt::{format_expr_flat, format_program, semantic_hash_item};
 use crate::parser::parse_program_full;
 use crate::span::{SourceMap, Span};
@@ -39,6 +40,8 @@ pub struct Change {
 pub struct PatchOutcome {
     pub report: Report,
     pub changes: Vec<Change>,
+    /// Mechanical mistakes in the patch that were repaired before verifying it.
+    pub fixes: Vec<AppliedFix>,
     /// Complete new file content; only present when the report is ok.
     pub new_source: Option<String>,
 }
@@ -52,16 +55,41 @@ fn reject(code: &'static str, message: String, hint: &str, file: &str) -> Failur
 
 /// Computes and verifies the patched module without touching the disk.
 pub fn plan(path: &Path, original: &str, req: &PatchRequest, opts: VerifyOptions) -> PatchOutcome {
-    let (source, changes, notes) = match edit(path, original, req) {
+    let mut fixes = Vec::new();
+    let mut req = req.clone();
+    let repaired = req.snippet.map(|text| repair(text, &mut |t| parse_program_full(t, 0).err().unwrap_or_default()));
+    if let Some((text, done)) = &repaired {
+        req.snippet = Some(text);
+        fixes.extend(done.iter().cloned());
+    }
+    let (source, changes, notes) = match edit(path, original, &req) {
         Ok(v) => v,
         Err(f) => {
             return PatchOutcome {
                 report: check_failed(f),
                 changes: Vec::new(),
+                fixes,
                 new_source: None,
             }
         }
     };
+    // Types tell more, but only the blocks of this patch are repaired.
+    let sent = |d: &Diagnostic| changes.iter().any(|c| Some(&c.id) == d.block_id.as_ref());
+    let (source, mut done) = repair(&source, &mut |t| match Module::from_source(path, t.to_string()) {
+        Ok(_) => Vec::new(),
+        Err(f) => f.diagnostics.into_iter().filter(sent).collect(),
+    });
+    let mut changes = changes;
+    let mut source = source;
+    if !done.is_empty() {
+        if let Ok(prog) = parse_program_full(&source, 0) {
+            source = format_program(&prog);
+            for c in changes.iter_mut().filter(|c| c.new_hash.is_some()) {
+                c.new_hash = prog.items.iter().find(|i| i.block_id() == c.id).map(semantic_hash_item);
+            }
+        }
+        fixes.append(&mut done);
+    }
     let report = match Module::from_source(path, source.clone()) {
         Err(f) => check_failed(f),
         Ok(m) => {
@@ -70,9 +98,15 @@ pub fn plan(path: &Path, original: &str, req: &PatchRequest, opts: VerifyOptions
                 .filter(|c| matches!(c.action, "replaced" | "inserted"))
                 .map(|c| c.id.clone())
                 .collect();
-            // Callers can break when a block they rely on changes, so they are fuzzed as well.
+            // A changed test may no longer notice what it noticed before.
+            let tested: BTreeSet<String> = changed
+                .iter()
+                .filter(|id| id.starts_with("test:"))
+                .flat_map(|id| m.checked.transitive_deps(id))
+                .collect();
+            // Callers can break when a block they rely on changes, so they are examined as well.
             let affected = |id: &str| {
-                changed.contains(id) || !m.checked.transitive_deps(id).is_disjoint(&changed)
+                changed.contains(id) || tested.contains(id) || !m.checked.transitive_deps(id).is_disjoint(&changed)
             };
             verify_module(&m, opts, &affected, notes)
         }
@@ -81,6 +115,7 @@ pub fn plan(path: &Path, original: &str, req: &PatchRequest, opts: VerifyOptions
         new_source: Some(source).filter(|_| report.ok),
         report,
         changes,
+        fixes,
     }
 }
 
@@ -276,7 +311,28 @@ fn weakened(old: &Item, new: &Item) -> Vec<Diagnostic> {
                 ));
             }
         }
+        (Item::Type(a), Item::Type(b)) => {
+            let kept: Vec<String> = b.invariants.iter().map(|i| format_expr_flat(&i.cond)).collect();
+            for text in a.invariants.iter().map(|i| format_expr_flat(&i.cond)).filter(|t| !kept.contains(t)) {
+                out.push(note(
+                    "W_CONTRACT_REMOVED",
+                    format!("this patch drops or changes `invariant {text}`"),
+                    "Keep the invariant unless the specification itself changed",
+                    &id,
+                ));
+            }
+        }
         (Item::Test(a), Item::Test(b)) => {
+            let known: Vec<String> = a.requires.iter().map(|r| format_expr_flat(&r.cond)).collect();
+            let narrowed = b.requires.iter().map(|r| format_expr_flat(&r.cond)).any(|r| !known.contains(&r));
+            if (!a.params.is_empty() && b.params.is_empty()) || narrowed && !a.params.is_empty() {
+                out.push(note(
+                    "W_TEST_WEAKENED",
+                    format!("`{id}` is now tried with fewer values"),
+                    "Handle the excluded values in the code, unless the specification rules them out",
+                    &id,
+                ));
+            }
             let (before, now) = (assertions(a), assertions(b));
             if now < before {
                 out.push(note(

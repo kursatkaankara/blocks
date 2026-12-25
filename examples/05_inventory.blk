@@ -1,0 +1,152 @@
+module demo.inventory
+
+type Item
+    intent "One kind of article in the warehouse"
+    name: Str
+    stock: Int
+    reserved: Int
+    invariant name != "" and not contains(name, ",") and trim(name) == name
+    invariant 0 <= reserved and reserved <= stock
+end
+
+fn available(item: Item) -> Int
+    intent "Pieces that can still be sold"
+    ensure result >= 0
+
+    item.stock - item.reserved
+end
+
+fn reserve(inout items: List[Item], name: Str, amount: Int) -> Unit ! Str
+    intent "Set pieces aside for a customer; an error leaves everything as it was"
+    require amount > 0 else "amount must be positive"
+    ensure len(items) == old(len(items))
+
+    for i in 0..len(items)
+        if items[i].name == name
+            if available(items[i]) < amount
+                return err "only ${available(items[i])} of `${name}` left"
+            end
+            items[i].reserved += amount
+            return ok ()
+        end
+    end
+    err "unknown article `${name}`"
+end
+
+fn index_by[T](items: List[T], keys: List[Str]) -> Map[Str, T]
+    intent "Look items up by key; the first item with a key wins"
+    require len(items) == len(keys)
+
+    mut out: Map[Str, T] = #{}
+    for i in 0..len(items)
+        if not map_has(out, keys[i])
+            map_set(inout out, keys[i], items[i])
+        end
+    end
+    out
+end
+
+fn to_line(item: Item) -> Str
+    "${item.name},${item.stock},${item.reserved}"
+end
+
+fn parse_line(line: Str) -> Item ! Str
+    intent "Read one line of the inventory file"
+
+    let cells = split(line, ",") |> map(|c| trim(c))
+    if len(cells) != 3 or cells[0] == ""
+        return err "expected `name,stock,reserved`, found `${line}`"
+    end
+    let stock = parse_int(cells[1])?
+    let reserved = parse_int(cells[2])?
+    if reserved < 0 or reserved > stock
+        return err "impossible amounts: `${line}`"
+    end
+    ok Item(name: cells[0], stock: stock, reserved: reserved)
+end
+
+fn load(path: Str) -> List[Item] ! Str uses fs.read
+    mut items: List[Item] = []
+    for line in lines(read_file(path)?)
+        if trim(line) != ""
+            push(inout items, parse_line(line)?)
+        end
+    end
+    ok items
+end
+
+fn save(path: Str, items: List[Item]) -> Unit ! Str uses fs.write
+    write_file(path, items |> map(|i| to_line(i) + "\n") |> join(""))
+end
+
+fn report(items: List[Item]) -> Str
+    let low = items |> filter(|i| available(i) == 0) |> map(|i| i.name)
+    match low
+        case names if is_empty(names) => "everything is available"
+        case names => "sold out: ${join(names, ", ")}"
+    end
+end
+
+fn main() uses io, env, fs.read, fs.write
+    intent "inventory <file> <article> <amount>"
+
+    let input = args()
+    match get(input, 0)
+        case some(path) if len(input) == 3 => match order(path, input[1], input[2])
+            case ok(text) => println(text)
+            case err(reason) => println("error: ${reason}")
+        end
+        case _ => println("usage: inventory <file> <article> <amount>")
+    end
+end
+
+fn order(path: Str, name: Str, amount: Str) -> Str ! Str uses fs.read, fs.write
+    intent "Reserve pieces in the file and say what is sold out"
+
+    mut items = load(path)?
+    reserve(inout items, name, parse_int(amount)?)?
+    save(path, items)?
+    ok report(items)
+end
+
+test "whatever is saved can be loaded" for items: List[Item]
+    save("stock.csv", items)?
+    assert_eq(load("stock.csv"), ok items)
+end
+
+test "reserving"
+    mut items = [Item(name: "bolt", stock: 5, reserved: 1), Item(name: "nut", stock: 2, reserved: 0)]
+    assert_eq(reserve(inout items, "nut", 2), ok ())
+    assert_eq(reserve(inout items, "nut", 1), err "only 0 of `nut` left")
+    assert_eq(reserve(inout items, "bolt", 0), err "amount must be positive")
+    assert_eq(reserve(inout items, "gear", 1), err "unknown article `gear`")
+    assert_eq(items |> map(|i| available(i)), [4, 0])
+    assert_eq(report(items), "sold out: nut")
+end
+
+test "orders change the file"
+    write_file("s.csv", "bolt, 5, 1\n\nnut,2,0\n")?
+    given_args(["s.csv", "bolt", "3"])
+    main()
+    assert_eq(printed(), "everything is available\n")
+    assert_eq(read_file("s.csv"), ok "bolt,5,4\nnut,2,0\n")
+    given_args(["s.csv", "bolt", "2"])
+    main()
+    given_args([])
+    main()
+    assert_eq(
+        printed(),
+        "error: only 1 of `bolt` left\nusage: inventory <file> <article> <amount>\n",
+    )
+end
+
+test "broken lines are refused"
+    assert_eq(parse_line("bolt,5"), err "expected `name,stock,reserved`, found `bolt,5`")
+    assert_eq(parse_line(" ,5,1"), err "expected `name,stock,reserved`, found ` ,5,1`")
+    assert_eq(parse_line("bolt,1,2"), err "impossible amounts: `bolt,1,2`")
+    assert_eq(parse_line("bolt,1,-1"), err "impossible amounts: `bolt,1,-1`")
+end
+
+test "the first item with a key wins"
+    assert_eq(index_by([1, 2, 3], ["a", "b", "a"]), #{"a": 1, "b": 2})
+end

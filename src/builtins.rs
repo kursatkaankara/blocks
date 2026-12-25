@@ -25,6 +25,11 @@ effects | fn now_ms() -> Int uses time | wall-clock milliseconds since the Unix 
 effects | fn now_ns() -> Int uses time | monotonic nanoseconds, for measuring durations
 effects | fn rand_int(min: Int, max: Int) -> Int uses rand | random integer in `min..=max`
 testing | fn assert_eq(actual: T, expected: T) | fail with both values shown unless they are equal
+world | fn given_args(values: List[Str]) | what `args()` returns
+world | fn given_env(name: Str, value: Str) | set an environment variable
+world | fn given_stdin(text: Str) | what `read_line()` reads, line by line
+world | fn given_time(ms: Int) | set the clock that `now_ms()` reads
+world | fn printed() -> Str | everything printed since the test started or since the last `printed()`
 math | fn abs(x: Int) -> Int | absolute value
 math | fn abs(x: Float) -> Float | absolute value
 math | fn min(a: Int, b: Int) -> Int | smaller value

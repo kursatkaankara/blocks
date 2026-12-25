@@ -67,3 +67,8 @@ test "compute_kernels_correctness"
     assert_eq(count_primes_sieve(1000), 168)
     assert_eq(longest_collatz_checksum(10), 67)
 end
+
+test "squares of primes are not prime"
+    assert_eq(count_primes_sieve(4), 2)
+    assert_eq(count_primes_sieve(9), 4)
+end

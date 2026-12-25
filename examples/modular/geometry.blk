@@ -48,3 +48,15 @@ fn is_valid(s: Shape) -> Bool
         case Shape.Rect(w, h) => w >= 0.0 and h >= 0.0
     end
 end
+
+test "areas and distances"
+    assert_eq(area(Shape.Circle(2.0)), 12.566370614359172)
+    assert_eq(distance(Vec2(x: 1.0, y: 2.0), Vec2(x: 4.0, y: 6.0)), 5.0)
+    assert is_valid(Shape.Rect(0.0, 0.0)) and is_valid(Shape.Circle(0.0))
+    assert not is_valid(Shape.Circle(-1.0)) and not is_valid(Shape.Rect(-1.0, 1.0))
+end
+
+test "distance is symmetric" for a: Vec2, b: Vec2
+    assert_eq(distance(a, b), distance(b, a))
+    assert_eq(distance(a, a), 0.0)
+end

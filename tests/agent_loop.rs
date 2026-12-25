@@ -149,15 +149,169 @@ end
 fn verify_reports_coverage_and_strict_mode_enforces_it() {
     let r = verify(BANK, false);
     assert!(r.ok, "{}", r.to_human());
-    assert_eq!(codes(&r, Severity::Warning), ["W_UNCOVERED"]);
+    assert_eq!(codes(&r, Severity::Warning), ["W_UNCOVERED", "W_UNPINNED"]);
     assert_eq!(r.coverage[0].uncovered_lines, [9]);
 
     let r = verify(BANK, true);
     assert_eq!((r.ok, r.stage), (false, "strict"));
 
-    let complete = BANK.replace("ok 69)\n", "ok 69)\n    assert_eq(withdraw(3000, 2000), ok 990)\n");
-    let r = verify(&complete, true);
+    // Every line runs now, but nobody says what happens at the limit of 1000.
+    let covered = BANK.replace("ok 69)\n", "ok 69)\n    assert_eq(withdraw(3000, 2000), ok 990)\n");
+    let r = verify(&covered, true);
+    assert_eq!(codes(&r, Severity::Warning), ["W_UNPINNED"], "{}", r.to_human());
+    assert!(r.diagnostics[0].message.contains("fee(1000)"), "{}", r.diagnostics[0].message);
+
+    // The suggested tests settle it.
+    let hint = r.diagnostics[0].fix_hint.clone().unwrap();
+    let tests = &hint[hint.find("test \"").unwrap()..];
+    let r = verify(&format!("{covered}\n{tests}\n"), true);
     assert!(r.ok, "{}", r.to_human());
+}
+
+#[test]
+fn unnoticed_changes_come_with_a_witness() {
+    let src = "fn grade(points: Int) -> Str\n    if points >= 50\n        return \"pass\"\n    end\n    \"fail\"\nend\n\ntest \"grade\"\n    assert_eq(grade(80), \"pass\")\n    assert_eq(grade(10), \"fail\")\nend\n";
+    let r = verify(src, false);
+    assert!(r.ok);
+    let m = &r.diagnostics[0].message;
+    assert!(m.contains("`>=` to `>`: `grade(50)` then returns \"fail\" instead of \"pass\""), "{m}");
+
+    // An `ensure` or a property test that decides the case is as good as an example.
+    let ensured = src.replace("-> Str\n", "-> Str\n    ensure (result == \"pass\") == (points >= 50)\n\n");
+    assert!(verify(&ensured, true).ok, "{}", verify(&ensured, true).to_human());
+    let property = format!("{src}\ntest \"limit\" for n: Int\n    assert (grade(n) == \"pass\") == (n > 49)\nend\n");
+    assert!(verify(&property, true).ok, "{}", verify(&property, true).to_human());
+}
+
+#[test]
+fn properties_are_tried_and_shrunk() {
+    let src = "fn join_all(xs: List[Str]) -> Str\n    join(xs, \",\")\nend\n\ntest \"round trip\" for xs: List[Str]\n    assert_eq(split(join_all(xs), \",\"), xs)\nend\n";
+    let r = verify(src, false);
+    assert_eq!(r.stage, "test");
+    // The smallest list that does not survive is the empty one.
+    assert!(r.diagnostics[0].message.contains("for `xs = []`"), "{}", r.diagnostics[0].message);
+
+    let r = verify("test \"never\" for n: Int\n    require n * 2 == 7\n    assert false\nend\n", false);
+    assert_eq!(codes(&r, Severity::Error), ["T_NO_INPUT"]);
+}
+
+#[test]
+fn invariants_hold_everywhere() {
+    let range = "type Range\n    lo: Int\n    hi: Int\n\n    invariant lo <= hi\nend\n\n";
+    // Generated ranges satisfy it, so nothing else has to be required.
+    let good = format!("{range}fn width(r: Range) -> Int\n    ensure result >= 0\n\n    r.hi - r.lo\nend\n");
+    let r = verify(&good, false);
+    assert!(r.ok && r.fuzz[0].cases == 200, "{}", r.to_human());
+    for body in [
+        "Range(lo: a, hi: b)",
+        "mut r = Range(lo: a, hi: a)\n    r.hi = b\n    r",
+        "Range(lo: a, hi: a) with (hi: b)",
+        "mut rs = [Range(lo: a, hi: a)]\n    rs[0].hi = b\n    rs[0]",
+    ] {
+        let r = verify(&format!("{range}fn make(a: Int, b: Int) -> Range\n    {body}\nend\n"), false);
+        assert_eq!(codes(&r, Severity::Error), ["T_INVARIANT"], "{body}");
+    }
+}
+
+#[test]
+fn effects_are_tried_in_a_simulated_world() {
+    let src = "fn first_line(path: Str) -> Str ! Str uses fs.read\n    ok lines(read_file(path)?)[0]\nend\n\ntest \"first line\"\n    write_file(\"/etc/notes.txt\", \"a\\nb\")?\n    assert_eq(first_line(\"/etc/notes.txt\"), ok \"a\")\nend\n";
+    let r = verify(src, false);
+    assert!(!Path::new("/etc/notes.txt").exists());
+    assert_eq!(r.stage, "fuzz", "{}", r.to_human());
+    let hint = r.diagnostics[0].fix_hint.clone().unwrap();
+    assert!(hint.starts_with("Handle this case in `fn:first_line`: files"), "{hint}");
+    assert!(hint.contains("write_file("), "the test recreates the file: {hint}");
+    // The suggested test fails for the same reason.
+    let test = &hint[hint.find("test \"").unwrap()..];
+    let r = verify(&format!("{src}\n{test}\n"), false);
+    assert_eq!((r.stage, r.diagnostics[0].code), ("test", "T_INDEX"), "{}", r.to_human());
+}
+
+const SLIPS: &str = "def total(prices: List<int>, name: string) -> string:
+    let sum = 0;
+    for p in prices:
+        if (p > 0 && !(p === 3)) {
+            sum += p;
+        }
+    end
+    let xs: List[Int] = []
+    xs.append(sum)
+    push(xs, prices.length())
+    return f\"{name}: \" + sum + ' ' + len(xs)
+end
+";
+
+#[test]
+fn mechanical_mistakes_are_repaired() {
+    let expected = "fn total(prices: List[Int], name: Str) -> Str
+    mut sum = 0
+    for p in prices
+        if p > 0 and not (p == 3)
+            sum += p
+        end
+    end
+    mut xs: List[Int] = []
+    push(inout xs, sum)
+    push(inout xs, len(prices))
+    return \"${name}: \" + to_str(sum) + \" \" + to_str(len(xs))
+end
+";
+    let o = patch("module m\n", PatchRequest { snippet: Some(SLIPS), ..Default::default() });
+    assert!(o.report.ok, "{}", o.report.to_human());
+    assert_eq!(o.new_source.unwrap(), format!("module m\n\n{expected}"));
+    let codes: Vec<&str> = o.fixes.iter().map(|f| f.code).collect();
+    assert!(codes.contains(&"E_METHOD_CALL") && codes.contains(&"E_MISSING_INOUT"), "{codes:?}");
+    assert!(o.fixes.iter().all(|f| f.before != f.after), "{:?}", o.fixes);
+}
+
+#[test]
+fn decisions_are_left_to_the_author() {
+    for (src, code) in [
+        ("fn f(n: Int) -> Int\n    return n // 2\nend\n", "E_AMBIGUOUS_COMMENT"),
+        ("fn f(n: Int)\n    println(n)\nend\n", "E_CAPABILITY_MISSING"),
+        ("fn f(a: Int, b: Int) -> Float\n    return a / b\nend\n", "E_TYPE_MISMATCH"),
+        ("fn f(total: Int) -> Int\n    return totl\nend\n", "E_UNDEFINED_VAR"),
+        ("fn f(n: Int) -> Int\n    n += 1\n    return n\nend\n", "E_IMMUTABLE_ASSIGN"),
+        ("fn g() -> Int ! Str\n    ok 1\nend\nfn f()\n    g()\nend\n", "E_UNUSED_RESULT"),
+    ] {
+        let o = patch("", PatchRequest { snippet: Some(src), ..Default::default() });
+        assert_eq!(codes(&o.report, Severity::Error), [code], "{src}");
+        assert!(o.fixes.is_empty() && o.new_source.is_none());
+    }
+}
+
+#[test]
+fn repairs_stay_inside_the_patch() {
+    let src = "fn add(xs: List[Int], n: Int) -> Int\n    len(xs) + n\nend\n\nfn use_it(n: Int) -> Int\n    mut xs: List[Int] = [n]\n    add(xs, 1)\nend\n";
+    let code = "fn add(inout xs: List[Int], n: Int) -> Int\n    xs.push(n)\n    xs.len()\nend\n";
+    let o = patch(src, PatchRequest { snippet: Some(code), ..Default::default() });
+    // The caller is not part of the patch: it is reported, not rewritten.
+    assert_eq!(codes(&o.report, Severity::Error), ["E_MISSING_INOUT"]);
+    assert_eq!(o.report.diagnostics[0].block_id.as_deref(), Some("fn:use_it"));
+    assert_eq!(o.fixes.len(), 2);
+}
+
+#[test]
+fn the_file_command_and_the_tool_server_work() {
+    let path = temp_path("fix.blk");
+    let file = path.to_str().unwrap();
+    std::fs::write(&path, SLIPS).unwrap();
+    let r = blocks(&["verify", file, "--json"], "");
+    assert!(String::from_utf8_lossy(&r.stdout).contains("Run `blocks fix "));
+    assert_eq!(blocks(&["fix", file, "--dry-run"], "").status.code(), Some(0));
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), SLIPS);
+    assert_eq!(blocks(&["fix", file], "").status.code(), Some(0));
+    assert_eq!(blocks(&["fmt", file, "--check"], "").status.code(), Some(0));
+
+    let call = format!(
+        "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{{\"name\":\"patch\",\"arguments\":{{\"file\":\"{file}\",\"code\":\"fn one() -> Int\\n    1\\nend\"}}}}}}\n"
+    );
+    let r = blocks(&["mcp"], &call);
+    let text = String::from_utf8_lossy(&r.stdout);
+    assert!(text.contains("\\\"applied\\\": true") && text.contains("\"isError\": false"), "{text}");
+    assert!(std::fs::read_to_string(&path).unwrap().contains("fn one()"));
+    std::fs::remove_file(&path).unwrap();
 }
 
 #[test]
@@ -217,6 +371,13 @@ fn a_patch_cannot_quietly_lower_the_bar() {
     let p = patch(BANK, PatchRequest { snippet: Some(weaker), ..Default::default() });
     assert!(p.report.ok, "{}", p.report.to_human());
     assert_eq!(codes(&p.report, Severity::Warning)[..2], ["W_CONTRACT_REMOVED", "W_TEST_WEAKENED"]);
+
+    let src = "type Range\n    lo: Int\n    hi: Int\n    invariant lo <= hi\nend\n\nfn width(r: Range) -> Int\n    r.hi - r.lo\nend\n\ntest \"never negative\" for r: Range\n    assert width(r) >= 0\nend\n";
+    let weaker = "type Range\n    lo: Int\n    hi: Int\nend\n\ntest \"never negative\" for r: Range\n    require r.lo <= r.hi\n\n    assert width(r) >= 0\nend\n";
+    let p = patch(src, PatchRequest { snippet: Some(weaker), ..Default::default() });
+    assert!(p.report.ok, "{}", p.report.to_human());
+    let warnings = codes(&p.report, Severity::Warning);
+    assert!(warnings.starts_with(&["W_CONTRACT_REMOVED", "W_TEST_WEAKENED"]), "{warnings:?}");
 }
 
 #[test]

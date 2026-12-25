@@ -55,6 +55,85 @@ const TYPE_IDIOMS: &[(&[&str], &str)] = &[
     (&["Any", "any", "Object", "auto", "var"], "Every value has one concrete type; use an `enum` to combine several"),
 ];
 
+/// Functions of other languages that differ only in their name.
+const FN_RENAMES: &[(&[&str], &str)] = &[
+    (&["length", "size", "strlen"], "len"),
+    (&["str", "string", "String", "toString", "to_string", "repr"], "to_str"),
+    (&["substring", "substr"], "slice"),
+    (&["indexOf"], "index_of"),
+    (&["has_key", "contains_key", "map_contains", "containsKey"], "map_has"),
+    (&["map_put", "map_insert"], "map_set"),
+    (&["map_delete"], "map_remove"),
+    (&["keys"], "map_keys"),
+    (&["values"], "map_values"),
+    (&["toUpperCase", "to_upper", "uppercase", "to_uppercase"], "upper"),
+    (&["toLowerCase", "to_lower", "lowercase", "to_lowercase"], "lower"),
+    (&["strip"], "trim"),
+    (&["startswith", "startsWith"], "starts_with"),
+    (&["endswith", "endsWith"], "ends_with"),
+    (&["includes"], "contains"),
+    (&["isEmpty"], "is_empty"),
+    (&["sorted"], "sort"),
+    (&["reversed"], "reverse"),
+    (&["puts", "echo"], "println"),
+    (&["assertEquals", "assertEqual", "assert_equal", "assert_equals", "expect_eq"], "assert_eq"),
+    (&["Some"], "some"),
+    (&["Ok"], "ok"),
+    (&["Err"], "err"),
+];
+
+const TYPE_RENAMES: &[(&[&str], &str)] = &[
+    (&["String", "string", "str", "Text"], "Str"),
+    (&["int", "Integer", "integer", "i64", "i32", "u32", "u64", "usize", "Long", "long"], "Int"),
+    (&["float", "f64", "f32", "Double", "double"], "Float"),
+    (&["bool", "Boolean", "boolean"], "Bool"),
+    (&["void", "Void", "unit"], "Unit"),
+];
+
+const VAR_RENAMES: &[(&[&str], &str)] = &[
+    (&["null", "nil", "None", "undefined", "NULL"], "none"),
+    (&["True", "TRUE"], "true"),
+    (&["False", "FALSE"], "false"),
+];
+
+fn renamed(table: &[(&[&str], &'static str)], name: &str) -> Option<&'static str> {
+    table.iter().find(|(names, _)| names.contains(&name)).map(|(_, new)| *new)
+}
+
+pub fn renamed_fn(name: &str) -> Option<&'static str> {
+    renamed(FN_RENAMES, name)
+}
+
+pub fn renamed_type(name: &str) -> Option<&'static str> {
+    renamed(TYPE_RENAMES, name)
+}
+
+pub fn renamed_var(name: &str) -> Option<&'static str> {
+    renamed(VAR_RENAMES, name)
+}
+
+/// The built-in that does what the method `name` does elsewhere, and whether it changes its first
+/// argument.
+pub fn method(name: &str) -> Option<(&'static str, bool)> {
+    if matches!(name, "append" | "push_back" | "add") {
+        return Some(("push", true));
+    }
+    let b = crate::builtins::lookup(renamed_fn(name).unwrap_or(name)).first()?;
+    let first = b.decl.params.first()?;
+    Some((b.decl.name.as_str(), first.is_inout))
+}
+
+/// The map built-in for a list built-in of the same meaning.
+pub fn for_map(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "get" => "map_get",
+        "contains" => "map_has",
+        "insert" => "map_set",
+        "remove_at" => "map_remove",
+        _ => return None,
+    })
+}
+
 fn idiom(table: &[(&[&str], &'static str)], name: &str) -> Option<String> {
     table
         .iter()

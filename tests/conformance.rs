@@ -41,6 +41,11 @@ fn control_flow_mutation_and_pipelines() {
 }
 
 #[test]
+fn generics_invariants_and_nested_patterns() {
+    check_output("features.blk", "features.expected");
+}
+
+#[test]
 fn every_trap_is_reported_identically() {
     let m = open("traps.blk");
     let native = Native::build(m.program(), &m.checked);
