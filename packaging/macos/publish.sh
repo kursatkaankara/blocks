@@ -11,7 +11,7 @@ notes=$(mktemp)
 cat > "$notes" <<N
 | Paket | İçindekiler |
 | :--- | :--- |
-| **Blocks-Editor-macOS.pkg** | Blocks Editor: program yazmak, çalıştırmak ve doğrulamak için Mac uygulaması. Derleyici içindedir, başka bir şey gerekmez. |
+| **Blocks-Editor-macOS.pkg** | Blocks Editor: program yazmak, çalıştırmak ve doğrulamak için Mac uygulaması. Derleyici içindedir, başka bir şey gerekmez. İstersen Ayarlar'dan Ajan düğmesini açıp kodu, kurulu olan Claude Code'a yazdırabilirsin. |
 | **Blocks-macOS.pkg** | Terminal ve yapay zekâ ajanları için \`blocks\` komutu. Yerel derleme için Rust'ı ve Apple komut satırı araçlarını da kurar. |
 
 Apple silicon ve Intel işlemcilerde, macOS 11 ve sonrasında çalışırlar. İkisini birlikte de kurabilirsin.

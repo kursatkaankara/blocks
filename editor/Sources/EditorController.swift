@@ -44,6 +44,7 @@ final class EditorController: NSWindowController, NSWindowDelegate, NSToolbarDel
         panel.endInput = { [weak self] in self?.task?.endInput() }
         panel.setRunning(false)
         showPlace()
+        NotificationCenter.default.addObserver(self, selector: #selector(showAgentButton), name: Agent.changed, object: nil)
     }
 
     /// Only the document knows the folder that imports are read from.
@@ -146,9 +147,14 @@ final class EditorController: NSWindowController, NSWindowDelegate, NSToolbarDel
         .init("build"): Button(
             title: "Derle", symbol: "hammer", tip: "Tek başına çalışan bir Mac programı oluşturur (⌘B)", action: #selector(buildProgram)
         ),
+        agent: Button(
+            title: "Ajan", symbol: "sparkles", tip: "Bu klasörde bir yapay zekâ ajanı açar: ne istediğini yaz, kodu o yazsın (⌘J)",
+            action: #selector(openAgent)
+        ),
     ]
-    private static let order = ["run", "stop", "verify", "", "fix", "format", "build"].map {
-        $0.isEmpty ? NSToolbarItem.Identifier.space : .init($0)
+    private static let agent = NSToolbarItem.Identifier("agent")
+    private static var order: [NSToolbarItem.Identifier] {
+        ["run", "stop", "verify", "", "fix", "format", "build"].map { $0.isEmpty ? .space : .init($0) } + (Agent.isOn ? [agent] : [])
     }
 
     private func buildToolbar(of window: NSWindow) {
@@ -162,6 +168,16 @@ final class EditorController: NSWindowController, NSWindowDelegate, NSToolbarDel
 
     func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] { Self.order }
     func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] { Self.order }
+
+    @objc private func showAgentButton() {
+        guard let toolbar = window?.toolbar else { return }
+        let index = toolbar.items.firstIndex { $0.itemIdentifier == Self.agent }
+        if let index = index, !Agent.isOn {
+            toolbar.removeItem(at: index)
+        } else if index == nil, Agent.isOn {
+            toolbar.insertItem(withItemIdentifier: Self.agent, at: toolbar.items.count)
+        }
+    }
 
     func toolbar(
         _ toolbar: NSToolbar, itemForItemIdentifier id: NSToolbarItem.Identifier, willBeInsertedIntoToolbar: Bool
@@ -184,6 +200,7 @@ final class EditorController: NSWindowController, NSWindowDelegate, NSToolbarDel
         switch action {
         case #selector(stopProgram): return task != nil
         case #selector(runProgram), #selector(verifyProgram), #selector(buildProgram): return task == nil
+        case #selector(openAgent): return Agent.isOn
         default: return true
         }
     }
@@ -446,6 +463,16 @@ final class EditorController: NSWindowController, NSWindowDelegate, NSToolbarDel
             }
         }
         if task != nil { begin(input: false) }
+    }
+
+    @objc func openAgent(_ sender: Any?) {
+        save { [weak self] url in
+            do {
+                try Agent.open(for: url, beside: self?.window)
+            } catch {
+                NSApp.presentError(error)
+            }
+        }
     }
 
     @objc func goToLine(_ sender: Any?) {
