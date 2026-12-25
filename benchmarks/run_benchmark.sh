@@ -6,11 +6,11 @@ TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
 echo "=================================================================="
-echo "  Blocks (.blk) vs Python 3.12 vs Native Rust — Speed Benchmark"
+echo "  Blocks (.blk) vs Python 3 vs Native Rust — Speed Benchmark"
 echo "  Workload: Sieve of Eratosthenes (N=1,000,000) + Collatz (300,000)"
 echo "=================================================================="
 
-# 1. Python 3.12 baseline
+# 1. Python 3 baseline
 cat > "$TMP_DIR/bench.py" << 'EOF'
 import time
 
@@ -50,7 +50,7 @@ t0 = time.perf_counter()
 primes = count_primes_sieve(1_000_000)
 collatz = longest_collatz_checksum(300_000)
 elapsed_ms = int((time.perf_counter() - t0) * 1000)
-print(f"[Python 3.12]      primes={primes} | collatz={collatz} | elapsed={elapsed_ms}ms")
+print(f"[Python 3]          primes={primes} | collatz={collatz} | elapsed={elapsed_ms}ms")
 EOF
 
 # 2. Hand-written idiomatic Rust baseline

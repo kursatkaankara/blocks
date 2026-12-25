@@ -1,5 +1,5 @@
 use crate::json::Json;
-use crate::span::{line_snippet, Span};
+use crate::span::{line_snippet, SourceMap, Span};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Severity {
@@ -41,6 +41,13 @@ impl Diagnostic {
         }
     }
 
+    pub fn warning(code: &'static str, message: impl Into<String>, span: Span) -> Self {
+        Self {
+            severity: Severity::Warning,
+            ..Self::error(code, message, span)
+        }
+    }
+
     pub fn with_block(mut self, block_id: impl Into<String>) -> Self {
         self.block_id = Some(block_id.into());
         self
@@ -51,32 +58,26 @@ impl Diagnostic {
         self
     }
 
-    pub fn to_json(&self, file: &str) -> Json {
+    pub fn to_json(&self, sources: &SourceMap) -> Json {
+        let snippet = line_snippet(sources.text(self.span.file), self.span.line).trim();
         Json::obj(vec![
             ("severity", Json::str(self.severity.as_str())),
             ("code", Json::str(self.code)),
-            ("file", Json::str(file)),
-            (
-                "block_id",
-                match &self.block_id {
-                    Some(b) => Json::str(b.clone()),
-                    None => Json::Null,
-                },
-            ),
+            ("file", Json::str(sources.path(self.span.file))),
+            ("block_id", Json::opt_str(self.block_id.as_deref())),
             ("line", Json::Int(self.span.line as i64)),
             ("col", Json::Int(self.span.col as i64)),
-            ("message", Json::str(self.message.clone())),
+            // The offending source line itself, so an agent never needs a second read to repair it.
             (
-                "fix_hint",
-                match &self.fix_hint {
-                    Some(h) => Json::str(h.clone()),
-                    None => Json::Null,
-                },
+                "source",
+                Json::opt_str(Some(snippet).filter(|s| !s.is_empty())),
             ),
+            ("message", Json::str(self.message.clone())),
+            ("fix_hint", Json::opt_str(self.fix_hint.as_deref())),
         ])
     }
 
-    pub fn format_human(&self, file: &str, source: &str) -> String {
+    pub fn format_human(&self, sources: &SourceMap) -> String {
         let mut out = String::new();
         let block_tag = self
             .block_id
@@ -93,15 +94,15 @@ impl Diagnostic {
         if self.span.line > 0 {
             out.push_str(&format!(
                 "  --> {}:{}:{}\n",
-                file, self.span.line, self.span.col
+                sources.path(self.span.file),
+                self.span.line,
+                self.span.col
             ));
-            let snippet = line_snippet(source, self.span.line);
+            let snippet = line_snippet(sources.text(self.span.file), self.span.line);
             if !snippet.is_empty() {
                 out.push_str(&format!("   |\n{:>3} | {}\n", self.span.line, snippet));
                 let caret_pad = self.span.col.saturating_sub(1);
-                let width = (self.span.end.saturating_sub(self.span.start))
-                    .max(1)
-                    .min(40);
+                let width = (self.span.end.saturating_sub(self.span.start)).clamp(1, 40);
                 out.push_str(&format!(
                     "   | {}{}\n",
                     " ".repeat(caret_pad),

@@ -1,35 +1,21 @@
 # Blocks (`.blk`)
 
-**Yapay Zekâ Ajanları için Tasarlanmış, İnsanlar için Kusursuz Okunabilirlikte, Rust Hızında ve Güvenliğinde Derlenen Programlama Dili.**
+**Yapay zekâ ajanlarının hatayı kendi kendine bulup düzeltebilmesi için tasarlanmış, insanların rahatça okuyabildiği, yerel makine koduna derlenen bir programlama dili.**
 
----
-
-## Neden Yeni Bir Programlama Dili?
-
-Mevcut programlama dilleri insan daktilosu çağı için tasarlandı; yapay zekâ ajanlarının (LLM) kod ürettiği ve insanların bu kodu denetlediği yeni çağda ise üç kritik darboğaz üretiyorlar:
-
-1. **Python'un Girinti (Indentation) Kırılganlığı ve Gizli Yan Etkileri:** Boşluk duyarlı sözdizimi, AI ajanları yama (patch) uygularken 2 boşlukluk kaymayla sessiz mantık hatalarına yol açar. Dinamik tipler ve gizli I/O çağrıları yüzünden bir fonksiyonun ne yaptığını anlamak için tüm depoyu bağlama (context) yüklemek gerekir.
-2. **Rust'ın Sözdizimsel Gürültüsü ve Borrow-Checker Döngüleri:** `<'a, 'b>`, `Pin<Box<dyn ...>>`, `::<>` (turbofish) ve noktalı virgül/parantez yığınları token bütçesini tüketir, ajanları çok turlu derleyici hatası döngülerine sokar.
-3. **Satır Numarası Tabanlı Kırılgan Düzenleme:** Dosyalar anlamsız metin satırları olarak düzenlenir; bir fonksiyon değiştiğinde satır numaraları kayar ve doğrulama sonradan yapılır.
-
-**Blocks (`.blk`)**, temel yapı taşını metin dosyası olmaktan çıkarıp **adreslenebilir, kendi sözleşmesini taşıyan, yetenek-güvenli Anlamsal Blok (Semantic Block)** haline getirir.
-
----
-
-## Bir Bakışta Blocks
+Blocks'un temel kuralı şudur: **hiçbir hata sessizce geçmez.** Bir yanlış ya derleme anında düzeltme önerisiyle reddedilir ya da çalışırken tam yeri ve girdileriyle birlikte yakalanır. Bir yapay zekânın hatasız koda ulaşması ilk seferde kusursuz yazmasına değil, her turda ne yapacağını kesin olarak bilmesine bağlıdır.
 
 ```blocks
 module finance.ledger
 
 type Summary
-    intent "Pozitif işlemlerin istatistiksel özeti"
+    intent "Pozitif işlemlerin özeti"
     count: Int
     total: Int
     mean: Float
 end
 
 fn summarize(raw: List[Int]) -> Summary ! Str
-    intent "Pozitif değerleri filtreler; adet, toplam ve ortalamayı hesaplar"
+    intent "Pozitif değerleri süzer; adet, toplam ve ortalamayı hesaplar"
     require len(raw) > 0 else "girdi listesi boş olamaz"
     ensure result.count > 0
     ensure result.total >= result.count
@@ -39,11 +25,9 @@ fn summarize(raw: List[Int]) -> Summary ! Str
         return err "pozitif değer bulunamadı"
     end
 
-    let total = positives |> sum()
+    let total = sum(positives)
     let count = len(positives)
-    let mean = to_float(total) / to_float(count)
-
-    return ok Summary(count: count, total: total, mean: mean)
+    return ok Summary(count: count, total: total, mean: to_float(total) / to_float(count))
 end
 
 fn main() uses io
@@ -53,104 +37,105 @@ fn main() uses io
     end
 end
 
-test "summarize_dogrulama"
+test "özet doğru hesaplanır"
+    assert_eq(summarize([10, -1, 20]), ok Summary(count: 2, total: 30, mean: 15.0))
     assert_eq(summarize([]), err "girdi listesi boş olamaz")
-    assert is_ok(summarize([10, 20, 30]))
+    assert_eq(summarize([-3]), err "pozitif değer bulunamadı")
 end
 ```
 
 ---
 
-## Blocks'un 6 Temel İnovasyonu
+## Yapay Zekâ Döngüsü
 
-### 1. Sıfır Girinti Kırılganlığı + Python Okunabilirliği
-- Süslü parantez `{}` veya noktalı virgül `;` yoktur; her blok açıkça `end` ile kapanır. AI ajanı düz (girintisiz) token üretse bile AST **%100 belirsizliksiz** ayrıştırılır ve `blocks fmt` tek bir kanonik biçime dönüştürür.
-- Mantıksal operatörler Python gibi `and`, `or`, `not` kelimeleridir; böylece `!` sembolü yalnızca hata döndürebilen tipler (`T ! E`) için ayrılmıştır.
-- İç içe parantez yığınları (`f(g(h(x)))`) yerine soldan sağa veri boru hatları (`|>`) kullanılır.
+```
+blocks guide                  dili ve bütün hazır fonksiyonları tek sayfada öğren
+blocks map / inspect          değişecek bloğu ve ihtiyaç duyduğu bağlamı al
+blocks patch --from - --json  bloğu ve testlerini birlikte gönder
+      │
+      ├─ ok: true   → dosya güncellendi, bitti
+      └─ ok: false  → dosyaya dokunulmadı; `next_action` ve `fix_hint` ne yapılacağını söyler, tekrar dene
+```
 
-### 2. Lifetime (`'a`) Olmadan Rust Güvenliği: *Ayrık `inout` Sahiplik Modeli*
-- Değişkenler ve parametreler varsayılan olarak **salt-okunur ödünç alınır (`let`)** — kopyalama maliyeti olmadan (`&T`) geçirilir.
-- Yerinde (in-place) değişim gerekiyorsa **hem fonksiyon tanımında hem de çağrı noktasında** `inout` yazılması zorunludur:
-  ```blocks
-  mut items = [1, 2]
-  push(inout items, 3)
-  ```
-- **Ayrıklık Yasası (`E_ALIAS_INOUT`):** Derleyici, `inout` olarak verilen bir değişkenin aynı çağrıdaki başka bir argümanla takma ad (alias) oluşturmasını derleme zamanında reddeder. Çöp toplayıcıya (GC) ihtiyaç duymadan veri yarışlarını ve bellek hatalarını önler.
+Her `patch` ve `verify` aynı adımlardan geçer:
 
-### 3. Sıfır Gizli Yetki (Zero Ambient Authority — `uses`)
-- Blocks'ta **tüm fonksiyonlar varsayılan olarak %100 saf (pure) ve deterministiktir**.
-- Bir fonksiyonun konsola yazması (`uses io`), dosya okuması (`uses fs.read`), dosya yazması (`uses fs.write`), ortam değişkeni okuması (`uses env`), saate erişmesi (`uses time`) veya rastgele sayı üretmesi (`uses rand`) için bu yeteneği imzasında beyan etmesi şarttır.
-- Bir insan denetçi, AI ajanının yazdığı 5.000 satırlık kodu satır satır okumak yerine `blocks audit` komutuyla hangi bloğun hangi dış yetkiye sahip olduğunu 1 saniyede görür.
+1. **Denetim:** Tipler, `inout` ayrıklığı, yetkiler, eksiksiz `match`, kullanılmayan sonuçlar. Bütün blokların hataları tek seferde raporlanır.
+2. **Testler:** Bütün `test` blokları çalışır. Sonsuz döngü ve sonsuz özyineleme durdurulup raporlanır.
+3. **Üretilmiş girdiler:** Her saf fonksiyon, `require` koşullarını sağlayan 200 girdiyle denenir. Bir çökme veya bozulan `ensure` bulunursa girdi en küçük hâline indirgenir ve hazır bir `test` bloğu olarak geri verilir.
+4. **Kapsam:** Hiçbir testin çalıştırmadığı satırlar listelenir. `--strict` ile bunlar da hatadır.
 
-### 4. Birinci Sınıf Sözleşmeler (`intent`, `require`, `ensure`) ve Satır İçi `test`
-- Dokümantasyon ölü yorum satırı değildir; `intent "..."` doğrudan AST düğümüdür.
-- `require <koşul> else <hata>` ön koşulları otomatik doğrular (`T ! E` fonksiyonlarda doğrudan `err` döndürür).
-- `ensure <koşul>` son koşulları (`result` üzerinden) her dönüş yolunda çalışma zamanında ve testlerde garanti altına alır.
+Örnek: Aşağıdaki fonksiyonun hiç testi yok, ama `verify` boş listeyi kendisi bulur.
 
-### 5. `null` ve İstisna (Exception) Yoktur
-- Opsiyonel değerler için `T?` (`some x`, `none`) ve hata yönetimi için `T ! E` (`ok x`, `err e` ve Rust tarzı `?` erken dönüş operatörü) yerleşiktir.
-- Cebirsel veri tipleri (`enum`) üzerinde `match` ifadeleri derleme zamanında **eksiksizlik (exhaustiveness)** kontrolünden geçer.
+```
+fn average(xs: List[Int]) -> Int
+    return sum(xs) / len(xs)
+end
+```
+```
+error[T_DIV_ZERO] [in fn:average]: generated input breaks `fn:average`: `average([])` -> division by zero
+```
 
-### 6. AI Ajanlarına Özel Semantik Araç Zinciri (`map`, `inspect`, `patch`, `--json`)
-- **`blocks map`**: Dosyanın tamamını okumadan tüm blok kimliklerini (`fn:summarize`, `type:Summary`), 64-bit anlamsal özetlerini (hash), yeteneklerini ve sözleşmelerini **~%60–80 daha az token** ile çıkarır.
-- **`blocks inspect`**: Tek bir bloğu, yalnızca bağımlı olduğu üst tipler/imzalar ve onu test eden `test` bloklarıyla birlikte dilimler.
-- **`blocks patch`**: Satır numarasına dokunmadan `fn:summarize` kimliğiyle bloğu günceller; otomatik biçimlendirir, tip/yetenek kontrolü yapar ve tüm `test` bloklarını koşturur. **Herhangi bir kontrol veya test başarısız olursa dosyayı atomik olarak geri alır (rollback)** ve ajana yapılandırılmış JSON `fix_hint` döndürür.
+**Neyi garanti etmez:** `ok: true`, hiçbir aşamanın hata bulamadığı anlamına gelir; matematiksel bir ispat değildir. Hiçbir testin veya sözleşmenin anlatmadığı bir davranış denetlenemez. Üretilen sayılar küçüktür; 64 bit sınırındaki taşmalar ancak çalışırken yakalanır. Bu yüzden `patch`, silinen ya da zayıflatılan test ve sözleşmeleri ayrıca bildirir.
 
 ---
 
-## Gerçek Performans: Python 3.12 vs Blocks Native vs Rust
+## Dilin Temel Kararları
 
-Blocks çift katmanlı bir çalışma mimarisine sahiptir:
-1. **Anlık Sanal Makine (`blocks run` / `blocks test`):** Mikrosaniyeler içinde sözleşme ve birim testi doğrulaması.
-2. **Yerel Makine Kodu Derleyicisi (`blocks build` / `blocks run --native`):** Sıfır GC'li Rust kodu üretip `rustc -C opt-level=3` (LLVM) ile bağımsız ikili (binary) dosya derler.
+- **Bloklar `end` ile kapanır.** Girintinin anlamı yoktur; `blocks fmt` tek bir kanonik biçim üretir ve yorumları korur.
+- **Değer anlamı.** Bir listeyi başka bir değişkene atamak veya fonksiyona vermek, sonradan yapılan değişikliğin öbür tarafta görünmesine yol açmaz.
+- **`inout` iki uçta da yazılır:** `push(inout items, 3)`. Aynı değişken o ifadede başka yerde kullanılamaz (`E_ALIAS_INOUT`).
+- **Gölgeleme yoktur.** Döngü içinde `let t = t + x` yazıp güncellemeyi kaybetmek derleme hatasıdır.
+- **Gizli yan etki yoktur.** Konsol, dosya, ortam, saat ve rastgelelik `uses io`, `uses fs.read` gibi bildirimler ister. `blocks audit` kimin neye eriştiğini gösterir.
+- **`null` ve istisna yoktur.** `T?` ve `T ! E` kullanılır; dönen bir hatayı görmezden gelmek derleme hatasıdır.
+- **Tam sayı taşması, sıfıra bölme ve geçersiz indis** her iki arka uçta da aynı kod ve konumla durdurulur.
+- **Sözleşmeler çalışır.** `require` çağıranın, `ensure` fonksiyonun sorumluluğudur; `old(x)` girişteki değeri verir.
 
-`./benchmarks/run_benchmark.sh` (Eratosthenes Kalburu `N=1,000,000` + Collatz `300,000` toplamı):
-
-| Çalışma Ortamı | Sonuç Doğrulaması | Süre | Python'a Göre Hız |
-| :--- | :--- | :---: | :---: |
-| **Python 3.12** | `primes=78498 \| collatz=35669725` | `4431 ms` | `1.0x` |
-| **Blocks (`blocks build`)** | `primes=78498 \| collatz=35669725` | **`49 ms`** | **`~90.4x daha hızlı`** |
-| **El Yazımı Rust (`rustc -O`)** | `primes=78498 \| collatz=35669725` | `48 ms` | `~92.3x daha hızlı` |
+Ayrıntılar: [docs/SPEC.md](docs/SPEC.md). Ajan talimatları: [AGENTS.md](AGENTS.md).
 
 ---
 
 ## Kurulum ve Kullanım
 
+`cargo build --release` yeterlidir; harici bağımlılık yoktur. `build` ve `run --native` için `rustc` gerekir.
+
 ```bash
-# Derleyiciyi derle
-cargo build --release
-
-# Statik tip, sahiplik (inout), yetenek (uses) ve match kontrolü
-./target/release/blocks check examples/02_agent_task_router.blk
-
-# Satır içi testleri ve sözleşmeleri (require/ensure) çalıştır
-./target/release/blocks test examples/02_agent_task_router.blk
-
-# Programı çalıştır (anlık VM veya yerel makine kodu)
+./target/release/blocks verify examples/02_agent_task_router.blk --strict
 ./target/release/blocks run examples/02_agent_task_router.blk
 ./target/release/blocks run examples/02_agent_task_router.blk --native
-
-# Bağımsız optimize edilmiş native binary üret
 ./target/release/blocks build examples/03_prime_benchmark.blk -o prime_bench
-./prime_bench
 
-# AI Ajan & İnsan Denetim Komutları
 ./target/release/blocks map examples/02_agent_task_router.blk
 ./target/release/blocks inspect examples/02_agent_task_router.blk fn:charge_budget
 ./target/release/blocks audit examples/02_agent_task_router.blk
-./target/release/blocks check examples/02_agent_task_router.blk --json
 ```
+
+Bütün komutlar için `blocks --help`.
+
+---
+
+## Performans
+
+`./benchmarks/run_benchmark.sh` (1.000.000'a kadar asal eleme ve 300.000 Collatz toplamı), bulut ortamında üç çalıştırmanın ortancası:
+
+| Ortam | Süre |
+| :--- | ---: |
+| Python 3 | 2199 ms |
+| Blocks, yerel derleme | 67 ms |
+| Elle yazılmış Rust (`-O`) | 43 ms |
+
+Blocks'un Rust'tan yavaş kalmasının nedeni her tam sayı işleminde taşma denetimi yapmasıdır; Rust'ın `-O` derlemesi taşmayı sessizce sarar. VM ise test ve doğrulama içindir: aynı iş VM'de yaklaşık 8 saniye sürer.
 
 ---
 
 ## Depo Yapısı
 
-- `src/lexer.rs` & `src/parser.rs` — Girinti kırılganlığı olmayan, dize enterpolasyonlu ve yapay zekâ hata ipuçlu ayrıştırıcı
-- `src/checker.rs` — Çift yönlü tip çıkarımı, `inout` ayrıklık denetimi, geçişli `uses` yetenek güvenliği ve eksiksiz `match` analizörü
-- `src/interp.rs` — Hızlı bellek-içi VM, sözleşme doğrulayıcı, çalışma zamanı yetenek kum havuzu (`--deny`) ve test koşucu
-- `src/codegen_rust.rs` — Sıfır GC'li yerel makine kodu üreteci (`rustc -O` arka ucu)
-- `src/fmt.rs` — Deterministik kanonik biçimlendirici ve yorum/boşluktan bağımsız 64-bit FNV-1a semantik blok özetleyici
-- `src/agent.rs` — AI ajanları için `map`, `inspect`, atomik rollback destekli `patch` ve `audit` motoru
-- `examples/` — Örnek Blocks programları ve çoklu dosya modül örneği (`examples/modular/`)
-- `benchmarks/run_benchmark.sh` — Python 3.12 vs Blocks vs Rust hız karşılaştırması
-- `docs/SPEC.md` & `AGENTS.md` — Dil spesifikasyonu ve AI ajan kullanım protokolü
+| Yol | Görev |
+| :--- | :--- |
+| `src/lexer.rs`, `src/parser.rs`, `src/ast.rs` | Hatalardan toparlanan ayrıştırıcı |
+| `src/checker.rs`, `src/hints.rs`, `src/builtins.rs` | Tip çıkarımı, güvenlik kuralları, düzeltme önerileri, hazır fonksiyonlar |
+| `src/interp.rs` | VM: sınırlar, kapsam ölçümü, çalışma zamanı hataları |
+| `src/fuzz.rs`, `src/verify.rs`, `src/patch.rs` | Üretilmiş girdiler, doğrulama raporu, atomik yama |
+| `src/codegen_rust.rs`, `src/runtime_prelude.rs` | Yerel derleme |
+| `src/agent.rs`, `src/fmt.rs`, `src/guide.md` | `map`, `inspect`, `audit`; biçimlendirici; dil kılavuzu |
+| `tests/` | Hata sınıfları, biçimlendirme, ajan döngüsü ve VM ile yerel derlemenin eşdeğerliği |
+| `examples/`, `benchmarks/` | Örnekler ve hız karşılaştırması |

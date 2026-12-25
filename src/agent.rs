@@ -1,487 +1,453 @@
+//! Read-only views of a module for agents and reviewers: `map`, `inspect`, `audit`.
+
 use std::collections::BTreeSet;
+use std::path::Path;
 
 use crate::ast::*;
 use crate::checker::{check_program, CheckedProgram};
 use crate::diag::Diagnostic;
-use crate::fmt::{format_expr, format_fn_signature, format_item, format_program, semantic_hash_item};
-use crate::interp::{Interpreter, TestOutcome};
+use crate::fmt::{format_expr_flat, format_fn_signature, format_item, semantic_hash_item};
 use crate::json::Json;
-use crate::parser::{parse_program, parse_single_item};
+use crate::loader::{self, LoadError, Loaded};
+use crate::parser::parse_program_full;
+use crate::span::SourceMap;
 
-/// `blocks map`: Generates a token-compressed semantic skeleton of a `.blk` module
-/// so AI agents can understand architecture, types, capabilities, contracts, and hashes
-/// using ~75% fewer context tokens.
-pub fn build_semantic_map_human(file: &str, source: &str, prog: &Program, checked: &CheckedProgram) -> String {
-    let mut out = String::new();
-    let mod_name = prog.module_name.as_deref().unwrap_or("<anonymous>");
-    out.push_str(&format!("# Blocks Semantic Map: {file} (module: {mod_name})\n"));
-
-    let mut skeleton_body = String::new();
-    for item in &prog.items {
-        let bid = item.block_id();
-        let hash = &semantic_hash_item(item)[..12];
-        match item {
-            Item::Const(c) => {
-                skeleton_body.push_str(&format!(
-                    "[{bid} #{hash}] const {}: {}\n",
-                    c.name,
-                    c.ty.display()
-                ));
-            }
-            Item::Type(t) => {
-                let fields: Vec<String> = t
-                    .fields
-                    .iter()
-                    .map(|f| format!("{}: {}", f.name, f.ty.display()))
-                    .collect();
-                skeleton_body.push_str(&format!(
-                    "[{bid} #{hash}] type {}({})\n",
-                    t.name,
-                    fields.join(", ")
-                ));
-                if let Some(intent) = &t.intent {
-                    skeleton_body.push_str(&format!("  intent: \"{intent}\"\n"));
-                }
-            }
-            Item::Enum(e) => {
-                let vars: Vec<String> = e
-                    .variants
-                    .iter()
-                    .map(|v| {
-                        if v.fields.is_empty() {
-                            v.name.clone()
-                        } else {
-                            let fs: Vec<String> = v
-                                .fields
-                                .iter()
-                                .map(|f| f.ty.display())
-                                .collect();
-                            format!("{}({})", v.name, fs.join(", "))
-                        }
-                    })
-                    .collect();
-                skeleton_body.push_str(&format!(
-                    "[{bid} #{hash}] enum {} = {}\n",
-                    e.name,
-                    vars.join(" | ")
-                ));
-                if let Some(intent) = &e.intent {
-                    skeleton_body.push_str(&format!("  intent: \"{intent}\"\n"));
-                }
-            }
-            Item::Fn(f) => {
-                let purity = if f.capabilities.is_empty() {
-                    "pure"
-                } else {
-                    "effectful"
-                };
-                skeleton_body.push_str(&format!(
-                    "[{bid} #{hash} {purity}] {}\n",
-                    format_fn_signature(f)
-                ));
-                if let Some(intent) = &f.intent {
-                    skeleton_body.push_str(&format!("  intent: \"{intent}\"\n"));
-                }
-                for r in &f.requires {
-                    skeleton_body.push_str(&format!("  require: {}\n", format_expr(&r.cond, 0)));
-                }
-                for e in &f.ensures {
-                    skeleton_body.push_str(&format!("  ensure:  {}\n", format_expr(&e.cond, 0)));
-                }
-                if let Some(deps) = checked.deps.get(&bid) {
-                    if !deps.is_empty() {
-                        let ds: Vec<&str> = deps.iter().map(|s| s.as_str()).collect();
-                        skeleton_body.push_str(&format!("  deps:    [{}]\n", ds.join(", ")));
-                    }
-                }
-            }
-            Item::Test(t) => {
-                let deps_str = checked
-                    .deps
-                    .get(&bid)
-                    .map(|d| {
-                        let v: Vec<&str> = d.iter().map(|s| s.as_str()).collect();
-                        v.join(", ")
-                    })
-                    .unwrap_or_default();
-                skeleton_body.push_str(&format!(
-                    "[{bid} #{hash}] test \"{}\" -> covers [{}]\n",
-                    t.name, deps_str
-                ));
-            }
-        }
-    }
-
-    let src_bytes = source.len().max(1);
-    let map_bytes = skeleton_body.len();
-    let saved_pct = if map_bytes < src_bytes {
-        ((src_bytes - map_bytes) * 100) / src_bytes
-    } else {
-        0
-    };
-    out.push_str(&format!(
-        "# Blocks: {} | Source: {}B -> Skeleton: {}B ({}% context saved)\n\n",
-        prog.items.len(),
-        source.len(),
-        map_bytes,
-        saved_pct
-    ));
-    out.push_str(&skeleton_body);
-    out
+/// Diagnostics together with the sources their spans point into.
+#[derive(Debug, Clone)]
+pub struct Failure {
+    pub diagnostics: Vec<Diagnostic>,
+    pub sources: SourceMap,
 }
 
-pub fn build_semantic_map_json(file: &str, source: &str, prog: &Program, checked: &CheckedProgram) -> Json {
-    let mut blocks = Vec::new();
-    for item in &prog.items {
-        let bid = item.block_id();
-        let hash = semantic_hash_item(item);
-        let deps: Vec<Json> = checked
-            .deps
-            .get(&bid)
-            .map(|d| d.iter().cloned().map(Json::Str).collect())
-            .unwrap_or_default();
+impl From<LoadError> for Failure {
+    fn from(e: LoadError) -> Self {
+        Failure {
+            diagnostics: e.diagnostics,
+            sources: e.sources,
+        }
+    }
+}
 
-        match item {
-            Item::Const(c) => {
-                blocks.push(Json::obj(vec![
-                    ("id", Json::str(bid)),
-                    ("kind", Json::str("const")),
-                    ("name", Json::str(c.name.clone())),
-                    ("hash", Json::str(hash)),
-                    ("type", Json::str(c.ty.display())),
-                    ("line", Json::Int(c.span.line as i64)),
-                    ("deps", Json::Arr(deps)),
-                ]));
+/// A linked and fully checked module.
+#[derive(Debug, Clone)]
+pub struct Module {
+    pub loaded: Loaded,
+    pub checked: CheckedProgram,
+    /// The root file alone, with its comments.
+    pub root: Program,
+}
+
+impl Module {
+    pub fn open(path: &Path) -> Result<Module, Failure> {
+        Self::from_loaded(loader::load(path)?)
+    }
+
+    /// Checks in-memory `source` as if it were stored at `path`.
+    pub fn from_source(path: &Path, source: String) -> Result<Module, Failure> {
+        Self::from_loaded(loader::link(path, source)?)
+    }
+
+    fn from_loaded(loaded: Loaded) -> Result<Module, Failure> {
+        let root = parse_program_full(loaded.sources.text(0), 0);
+        match (check_program(&loaded.program), root) {
+            (Ok(checked), Ok(root)) => Ok(Module {
+                loaded,
+                checked,
+                root,
+            }),
+            (Err(diagnostics), _) | (_, Err(diagnostics)) => Err(Failure {
+                diagnostics,
+                sources: loaded.sources,
+            }),
+        }
+    }
+
+    pub fn program(&self) -> &Program {
+        &self.loaded.program
+    }
+
+    pub fn sources(&self) -> &SourceMap {
+        &self.loaded.sources
+    }
+
+    pub fn source(&self) -> &str {
+        self.sources().text(0)
+    }
+
+    pub fn path(&self) -> &str {
+        self.sources().path(0)
+    }
+
+    /// Checker warnings about the root file (imported files are verified on their own).
+    pub fn warnings(&self) -> Vec<Diagnostic> {
+        let own = |d: &&Diagnostic| d.span.file == 0;
+        self.checked.warnings.iter().filter(own).cloned().collect()
+    }
+
+    fn deps(&self, id: &str) -> Vec<String> {
+        self.checked.deps.get(id).into_iter().flatten().cloned().collect()
+    }
+
+    /// `(directly, indirectly)` covering tests of a block.
+    fn tests_of(&self, id: &str) -> (Vec<&TestDecl>, Vec<&TestDecl>) {
+        let (mut direct, mut indirect) = (Vec::new(), Vec::new());
+        for item in &self.root.items {
+            let Item::Test(t) = item else { continue };
+            let tid = item.block_id();
+            if self.checked.deps.get(&tid).map_or(false, |d| d.contains(id)) {
+                direct.push(t);
+            } else if self.checked.transitive_deps(&tid).contains(id) {
+                indirect.push(t);
             }
+        }
+        (direct, indirect)
+    }
+}
+
+fn contracts(f: &FnDecl) -> (Vec<String>, Vec<String>) {
+    let requires = f
+        .requires
+        .iter()
+        .map(|r| match &r.else_err {
+            Some(e) => format!("{} else {}", format_expr_flat(&r.cond), format_expr_flat(e)),
+            None => format_expr_flat(&r.cond),
+        })
+        .collect();
+    let ensures = f.ensures.iter().map(|e| format_expr_flat(&e.cond)).collect();
+    (requires, ensures)
+}
+
+fn variant_text(v: &VariantDecl) -> String {
+    if v.fields.is_empty() {
+        return v.name.clone();
+    }
+    let fs: Vec<String> = v.fields.iter().map(|f| format!("{}: {}", f.name, f.ty.display())).collect();
+    format!("{}({})", v.name, fs.join(", "))
+}
+
+/// `blocks map`: every block of the file as one or a few lines, without bodies.
+pub fn map_human(m: &Module) -> String {
+    let mut body = String::new();
+    for item in &m.root.items {
+        let id = item.block_id();
+        let tag = format!("{id} #{}", semantic_hash_item(item));
+        let (head, intent) = match item {
+            Item::Const(c) => (format!("[{tag}] const {}: {}", c.name, c.ty.display()), None),
             Item::Type(t) => {
-                let fields: Vec<Json> = t
-                    .fields
-                    .iter()
-                    .map(|f| {
-                        Json::obj(vec![
-                            ("name", Json::str(f.name.clone())),
-                            ("type", Json::str(f.ty.display())),
-                        ])
-                    })
-                    .collect();
-                blocks.push(Json::obj(vec![
-                    ("id", Json::str(bid)),
-                    ("kind", Json::str("type")),
-                    ("name", Json::str(t.name.clone())),
-                    ("hash", Json::str(hash)),
-                    (
-                        "intent",
-                        t.intent
-                            .as_ref()
-                            .map(|s| Json::str(s.clone()))
-                            .unwrap_or(Json::Null),
-                    ),
-                    ("fields", Json::Arr(fields)),
-                    ("line", Json::Int(t.span.line as i64)),
-                    ("deps", Json::Arr(deps)),
-                ]));
+                let fs: Vec<String> = t.fields.iter().map(|f| format!("{}: {}", f.name, f.ty.display())).collect();
+                (format!("[{tag}] type {}({})", t.name, fs.join(", ")), t.intent.as_ref())
             }
             Item::Enum(e) => {
-                let variants: Vec<Json> = e
-                    .variants
-                    .iter()
-                    .map(|v| Json::str(v.name.clone()))
-                    .collect();
-                blocks.push(Json::obj(vec![
-                    ("id", Json::str(bid)),
-                    ("kind", Json::str("enum")),
-                    ("name", Json::str(e.name.clone())),
-                    ("hash", Json::str(hash)),
-                    (
-                        "intent",
-                        e.intent
-                            .as_ref()
-                            .map(|s| Json::str(s.clone()))
-                            .unwrap_or(Json::Null),
-                    ),
-                    ("variants", Json::Arr(variants)),
-                    ("line", Json::Int(e.span.line as i64)),
-                    ("deps", Json::Arr(deps)),
-                ]));
+                let vs: Vec<String> = e.variants.iter().map(variant_text).collect();
+                (format!("[{tag}] enum {} = {}", e.name, vs.join(" | ")), e.intent.as_ref())
             }
             Item::Fn(f) => {
-                let caps: Vec<Json> = f
-                    .capabilities
-                    .iter()
-                    .map(|c| Json::str(c.as_str()))
-                    .collect();
-                let reqs: Vec<Json> = f
-                    .requires
-                    .iter()
-                    .map(|r| Json::str(format_expr(&r.cond, 0)))
-                    .collect();
-                let enss: Vec<Json> = f
-                    .ensures
-                    .iter()
-                    .map(|e| Json::str(format_expr(&e.cond, 0)))
-                    .collect();
-                blocks.push(Json::obj(vec![
-                    ("id", Json::str(bid)),
-                    ("kind", Json::str("fn")),
-                    ("name", Json::str(f.name.clone())),
-                    ("hash", Json::str(hash)),
-                    ("signature", Json::str(format_fn_signature(f))),
-                    ("pure", Json::Bool(f.capabilities.is_empty())),
-                    ("capabilities", Json::Arr(caps)),
-                    (
-                        "intent",
-                        f.intent
-                            .as_ref()
-                            .map(|s| Json::str(s.clone()))
-                            .unwrap_or(Json::Null),
-                    ),
-                    ("requires", Json::Arr(reqs)),
-                    ("ensures", Json::Arr(enss)),
-                    ("line", Json::Int(f.span.line as i64)),
-                    ("deps", Json::Arr(deps)),
-                ]));
+                let purity = if f.capabilities.is_empty() { "pure" } else { "effectful" };
+                (format!("[{tag} {purity}] {}", format_fn_signature(f)), f.intent.as_ref())
             }
-            Item::Test(t) => {
-                blocks.push(Json::obj(vec![
-                    ("id", Json::str(bid)),
-                    ("kind", Json::str("test")),
-                    ("name", Json::str(t.name.clone())),
-                    ("hash", Json::str(hash)),
-                    ("line", Json::Int(t.span.line as i64)),
-                    ("deps", Json::Arr(deps)),
-                ]));
+            Item::Test(t) => (
+                format!("[{tag}] test \"{}\" -> covers [{}]", t.name, m.deps(&id).join(", ")),
+                None,
+            ),
+        };
+        body.push_str(&head);
+        body.push('\n');
+        if let Some(intent) = intent {
+            body.push_str(&format!("  intent: \"{intent}\"\n"));
+        }
+        if let Item::Fn(f) = item {
+            let (requires, ensures) = contracts(f);
+            for r in requires {
+                body.push_str(&format!("  require: {r}\n"));
+            }
+            for e in ensures {
+                body.push_str(&format!("  ensure:  {e}\n"));
+            }
+            let deps = m.deps(&id);
+            if !deps.is_empty() {
+                body.push_str(&format!("  deps:    [{}]\n", deps.join(", ")));
             }
         }
     }
 
+    let (src, map) = (m.source().len(), body.len());
+    let saved = src.saturating_sub(map) * 100 / src.max(1);
+    let imports: Vec<&str> = m.root.imports.iter().map(|i| i.path.as_str()).collect();
+    let imports = if imports.is_empty() {
+        String::new()
+    } else {
+        format!("# Imports: {}\n", imports.join(", "))
+    };
+    format!(
+        "# Blocks Semantic Map: {} (module: {})\n# Blocks: {} | Source: {src}B -> Skeleton: {map}B ({saved}% context saved)\n{imports}\n{body}",
+        m.path(),
+        m.root.module_name.as_deref().unwrap_or("<anonymous>"),
+        m.root.items.len(),
+    )
+}
+
+pub fn map_json(m: &Module) -> Json {
+    let blocks = m.root.items.iter().map(|item| {
+        let id = item.block_id();
+        let deps = Json::strs(m.deps(&id));
+        let mut entries = vec![
+            ("id", Json::str(id.clone())),
+            ("hash", Json::str(semantic_hash_item(item))),
+            ("line", Json::Int(item.span().line as i64)),
+        ];
+        match item {
+            Item::Const(c) => entries.push(("type", Json::str(c.ty.display()))),
+            Item::Type(t) => {
+                let field = |f: &FieldDecl| format!("{}: {}", f.name, f.ty.display());
+                entries.push(("intent", Json::opt_str(t.intent.as_deref())));
+                entries.push(("fields", Json::strs(t.fields.iter().map(field))));
+            }
+            Item::Enum(e) => {
+                entries.push(("intent", Json::opt_str(e.intent.as_deref())));
+                entries.push(("variants", Json::strs(e.variants.iter().map(variant_text))));
+            }
+            Item::Fn(f) => {
+                let (requires, ensures) = contracts(f);
+                let (direct, indirect) = m.tests_of(&id);
+                let tests = direct.iter().chain(&indirect).map(|t| format!("test:{}", t.name));
+                entries.push(("signature", Json::str(format_fn_signature(f))));
+                entries.push(("intent", Json::opt_str(f.intent.as_deref())));
+                entries.push(("requires", Json::strs(requires)));
+                entries.push(("ensures", Json::strs(ensures)));
+                entries.push(("tests", Json::strs(tests)));
+            }
+            Item::Test(_) => {}
+        }
+        entries.push(("deps", deps));
+        // Absent means none: an agent pays for every byte of this document.
+        entries.retain(|(_, v)| !matches!(v, Json::Null) && !matches!(v, Json::Arr(a) if a.is_empty()));
+        Json::obj(entries)
+    });
     Json::obj(vec![
-        ("file", Json::str(file)),
-        (
-            "module",
-            prog.module_name
-                .as_ref()
-                .map(|m| Json::str(m.clone()))
-                .unwrap_or(Json::Null),
-        ),
-        ("source_bytes", Json::Int(source.len() as i64)),
-        ("block_count", Json::Int(prog.items.len() as i64)),
-        ("blocks", Json::Arr(blocks)),
+        ("ok", Json::Bool(true)),
+        ("file", Json::str(m.path())),
+        ("module", Json::opt_str(m.root.module_name.as_deref())),
+        ("imports", Json::strs(m.root.imports.iter().map(|i| i.path.clone()))),
+        ("source_bytes", Json::Int(m.source().len() as i64)),
+        ("block_count", Json::Int(m.root.items.len() as i64)),
+        ("blocks", Json::Arr(blocks.collect())),
     ])
 }
 
-/// `blocks inspect`: Extracts a minimal dependency-sliced context window around `<block_id>`:
-/// 1. Full canonical source of `<block_id>`
-/// 2. Signatures/definitions of blocks it directly depends on
-/// 3. Inline `test` blocks that directly exercise `<block_id>`
-#[derive(Debug)]
+/// `blocks inspect`: everything needed to rewrite one block, and nothing else.
+#[derive(Debug, Clone)]
 pub struct InspectSlice {
-    pub target_id: String,
-    pub target_hash: String,
-    pub target_source: String,
-    pub upstream_context: Vec<(String, String)>,
-    pub covering_tests: Vec<(String, String)>,
+    pub id: String,
+    pub hash: String,
+    /// File that defines the block.
+    pub file: String,
+    /// Canonical source including comments.
+    pub source: String,
+    /// `(id, context)`: signatures and contracts of called functions, full definitions of types.
+    pub upstream: Vec<(String, String)>,
+    /// Blocks that use this one and must keep working.
+    pub callers: Vec<String>,
+    /// `(id, source)` of the tests that call the block directly.
+    pub tests: Vec<(String, String)>,
+    pub indirect_tests: Vec<String>,
 }
 
-pub fn inspect_block_slice(
-    prog: &Program,
-    checked: &CheckedProgram,
-    query_id: &str,
-) -> Result<InspectSlice, String> {
-    let target_item = prog
-        .items
-        .iter()
-        .find(|it| it.block_id() == query_id || it.name() == query_id)
-        .ok_or_else(|| {
-            let available: Vec<String> = prog.items.iter().map(|i| i.block_id()).collect();
-            format!(
-                "block `{query_id}` not found. Available blocks: {}",
-                available.join(", ")
-            )
-        })?;
+/// Resolves a block ID, or a bare name if it is unambiguous.
+pub fn resolve_block<'a>(items: &'a [Item], query: &str) -> Result<&'a Item, String> {
+    if let Some(item) = items.iter().find(|i| i.block_id() == query) {
+        return Ok(item);
+    }
+    let named: Vec<&Item> = items.iter().filter(|i| i.name() == query).collect();
+    match named.as_slice() {
+        [one] => Ok(one),
+        [] => {
+            let ids: Vec<String> = items.iter().map(|i| i.block_id()).collect();
+            let guess = crate::hints::closest(query, ids.iter().map(String::as_str))
+                .map(|g| format!("Did you mean `{g}`? "))
+                .unwrap_or_default();
+            Err(format!("block `{query}` not found. {guess}Available blocks: {}", ids.join(", ")))
+        }
+        many => {
+            let ids: Vec<String> = many.iter().map(|i| i.block_id()).collect();
+            Err(format!("`{query}` is ambiguous; use one of: {}", ids.join(", ")))
+        }
+    }
+}
 
-    let canonical_id = target_item.block_id();
-    let direct_deps = checked
-        .deps
-        .get(&canonical_id)
-        .cloned()
-        .unwrap_or_default();
+fn type_names(t: &TypeExpr, out: &mut BTreeSet<String>) {
+    match t {
+        TypeExpr::Unit => {}
+        TypeExpr::Named(n) => {
+            out.insert(n.clone());
+        }
+        TypeExpr::List(a) | TypeExpr::Option(a) => type_names(a, out),
+        TypeExpr::Map(a, b) | TypeExpr::Result(a, b) => {
+            type_names(a, out);
+            type_names(b, out);
+        }
+    }
+}
 
-    let mut upstream_context = Vec::new();
-    for dep_id in &direct_deps {
-        if dep_id == &canonical_id {
+pub fn inspect(m: &Module, query: &str) -> Result<InspectSlice, String> {
+    let items = &m.program().items;
+    let target = resolve_block(items, query)?;
+    let id = target.block_id();
+    let with_comments = m.root.items.iter().find(|i| i.block_id() == id && target.span().file == 0);
+    let source_of = |i: &Item| format_item(i);
+
+    // Direct dependencies, plus the types needed to understand them.
+    let mut upstream = Vec::new();
+    let mut seen: BTreeSet<String> = [id.clone()].into();
+    let mut queue: Vec<String> = m.deps(&id);
+    queue.reverse();
+    while let Some(dep) = queue.pop() {
+        if !seen.insert(dep.clone()) {
             continue;
         }
-        if let Some(dep_item) = prog.items.iter().find(|i| &i.block_id() == dep_id) {
-            let summary = match dep_item {
-                Item::Fn(f) => {
-                    let mut s = format_fn_signature(f);
-                    if let Some(intent) = &f.intent {
-                        s.push_str(&format!("  # intent: \"{intent}\""));
-                    }
-                    s
+        let Some(item) = items.iter().find(|i| i.block_id() == dep) else {
+            continue;
+        };
+        let context = match item {
+            Item::Fn(f) => {
+                let mut names = BTreeSet::new();
+                f.params.iter().for_each(|p| type_names(&p.ty, &mut names));
+                type_names(&f.ret_ty, &mut names);
+                for n in names {
+                    queue.push(format!("type:{n}"));
+                    queue.push(format!("enum:{n}"));
                 }
-                other => format_item(other).trim_end().to_string(),
-            };
-            upstream_context.push((dep_id.clone(), summary));
-        }
-    }
-
-    let mut covering_tests = Vec::new();
-    for item in &prog.items {
-        if let Item::Test(_) = item {
-            let tid = item.block_id();
-            if checked
-                .deps
-                .get(&tid)
-                .map_or(false, |d| d.contains(&canonical_id))
-            {
-                covering_tests.push((tid, format_item(item)));
+                let mut s = format_fn_signature(f);
+                if let Some(intent) = &f.intent {
+                    s.push_str(&format!("\n    intent \"{intent}\""));
+                }
+                let (requires, ensures) = contracts(f);
+                requires.iter().for_each(|r| s.push_str(&format!("\n    require {r}")));
+                ensures.iter().for_each(|e| s.push_str(&format!("\n    ensure {e}")));
+                s
             }
-        }
+            other => {
+                queue.extend(m.deps(&dep));
+                source_of(other).trim_end().to_string()
+            }
+        };
+        upstream.push((dep, context));
     }
 
+    let callers = m
+        .checked
+        .deps
+        .iter()
+        .filter(|(from, to)| **from != id && !from.starts_with("test:") && to.contains(&id))
+        .map(|(from, _)| from.clone())
+        .collect();
+    let (direct, indirect) = m.tests_of(&id);
     Ok(InspectSlice {
-        target_id: canonical_id,
-        target_hash: semantic_hash_item(target_item),
-        target_source: format_item(target_item),
-        upstream_context,
-        covering_tests,
+        hash: semantic_hash_item(target),
+        file: m.sources().path(target.span().file).to_string(),
+        source: source_of(with_comments.unwrap_or(target)),
+        upstream,
+        callers,
+        tests: direct
+            .iter()
+            .map(|t| (format!("test:{}", t.name), source_of(&Item::Test((*t).clone()))))
+            .collect(),
+        indirect_tests: indirect.iter().map(|t| format!("test:{}", t.name)).collect(),
+        id,
     })
 }
 
-/// Result of `blocks patch`: Transactional block-level replacement/insertion/deletion
-/// gated on static checking AND inline test execution.
-#[derive(Debug)]
-pub struct PatchReport {
-    pub action: &'static str, // "replaced", "inserted", "deleted"
-    pub block_id: String,
-    pub new_hash: Option<String>,
-    pub formatted_program: String,
-    pub tests: Vec<TestOutcome>,
-}
-
-#[derive(Debug)]
-pub enum PatchFailure {
-    Diagnostics(Vec<Diagnostic>),
-    TestFailures(Vec<TestOutcome>),
-    Message(String),
-}
-
-pub fn apply_transactional_patch(
-    original_source: &str,
-    target_block_id: &str,
-    replacement_snippet: Option<&str>,
-) -> Result<PatchReport, PatchFailure> {
-    let mut prog = parse_program(original_source).map_err(PatchFailure::Diagnostics)?;
-
-    let action;
-    let final_id;
-    let new_hash;
-
-    if let Some(snippet) = replacement_snippet {
-        let new_item = parse_single_item(snippet).map_err(PatchFailure::Diagnostics)?;
-        final_id = new_item.block_id();
-        new_hash = Some(semantic_hash_item(&new_item));
-
-        if let Some(existing_slot) = prog
-            .items
-            .iter_mut()
-            .find(|it| it.block_id() == target_block_id || it.name() == target_block_id || it.block_id() == final_id)
-        {
-            *existing_slot = new_item;
-            action = "replaced";
-        } else {
-            prog.items.push(new_item);
-            action = "inserted";
-        }
-    } else {
-        let before = prog.items.len();
-        prog.items
-            .retain(|it| it.block_id() != target_block_id && it.name() != target_block_id);
-        if prog.items.len() == before {
-            return Err(PatchFailure::Message(format!(
-                "cannot delete `{target_block_id}`: block not found"
-            )));
-        }
-        final_id = target_block_id.to_string();
-        new_hash = None;
-        action = "deleted";
+impl InspectSlice {
+    pub fn to_json(&self) -> Json {
+        let pairs = |xs: &[(String, String)], key: &str| {
+            let one = |(id, text): &(String, String)| {
+                Json::obj(vec![("id", Json::str(id.clone())), (key, Json::str(text.clone()))])
+            };
+            Json::Arr(xs.iter().map(one).collect())
+        };
+        Json::obj(vec![
+            ("ok", Json::Bool(true)),
+            ("block_id", Json::str(self.id.clone())),
+            ("hash", Json::str(self.hash.clone())),
+            ("file", Json::str(self.file.clone())),
+            ("source", Json::str(self.source.clone())),
+            ("upstream_dependencies", pairs(&self.upstream, "context")),
+            ("callers", Json::strs(self.callers.clone())),
+            ("covering_tests", pairs(&self.tests, "source")),
+            ("indirect_tests", Json::strs(self.indirect_tests.clone())),
+        ])
     }
 
-    // Gate 1: Canonical format & re-parse so spans reflect the patched document accurately
-    let formatted = format_program(&prog);
-    let reparsed = parse_program(&formatted).map_err(PatchFailure::Diagnostics)?;
-
-    // Gate 2: Full static type, `inout` ownership, exhaustiveness, and `uses` capability verification
-    let _checked = check_program(&reparsed).map_err(PatchFailure::Diagnostics)?;
-
-    // Gate 3: Run all inline `test` blocks & `require`/`ensure` contracts
-    let outcomes = Interpreter::run_tests(&reparsed).map_err(PatchFailure::Message)?;
-    if outcomes.iter().any(|o| !o.passed) {
-        return Err(PatchFailure::TestFailures(outcomes));
+    pub fn to_human(&self) -> String {
+        let mut out = format!("# Inspect Block: {} (hash: {}, file: {})\n\n", self.id, self.hash, self.file);
+        if !self.upstream.is_empty() {
+            out.push_str(&format!("## Upstream Dependencies ({})\n", self.upstream.len()));
+            for (id, ctx) in &self.upstream {
+                out.push_str(&format!("# [{id}]\n{ctx}\n"));
+            }
+            out.push('\n');
+        }
+        out.push_str(&format!("## Target Block Source\n{}", self.source));
+        if !self.callers.is_empty() {
+            out.push_str(&format!("\n## Used By\n{}\n", self.callers.join(", ")));
+        }
+        if !self.tests.is_empty() {
+            out.push_str(&format!("\n## Covering Inline Tests ({})\n", self.tests.len()));
+            self.tests.iter().for_each(|(_, src)| out.push_str(src));
+        }
+        if !self.indirect_tests.is_empty() {
+            out.push_str(&format!("\n## Indirectly Covering Tests\n{}\n", self.indirect_tests.join(", ")));
+        }
+        out
     }
-
-    Ok(PatchReport {
-        action,
-        block_id: final_id,
-        new_hash,
-        formatted_program: formatted,
-        tests: outcomes,
-    })
 }
 
-/// `blocks audit`: Human trust & zero-ambient-authority capability report over AI-written code.
+/// `blocks audit`: what the code may do to the outside world, and how well it is specified.
+#[derive(Debug, Clone, Default)]
 pub struct AuditSummary {
-    pub total_fns: usize,
     pub pure_fns: Vec<String>,
     pub effectful_fns: Vec<(String, Vec<String>)>,
+    pub capability_footprint: BTreeSet<String>,
     pub total_contracts: usize,
     pub total_tests: usize,
-    pub capability_footprint: BTreeSet<String>,
+    /// Functions of this file that no test reaches.
+    pub untested_fns: Vec<String>,
+    /// Functions of this file without any `require` / `ensure`.
+    pub uncontracted_fns: Vec<String>,
 }
 
-pub fn audit_program(prog: &Program) -> AuditSummary {
-    let mut total_fns = 0;
-    let mut pure_fns = Vec::new();
-    let mut effectful_fns = Vec::new();
-    let mut total_contracts = 0;
-    let mut total_tests = 0;
-    let mut capability_footprint = BTreeSet::new();
+impl AuditSummary {
+    pub fn total_fns(&self) -> usize {
+        self.pure_fns.len() + self.effectful_fns.len()
+    }
+}
 
-    for item in &prog.items {
+pub fn audit(m: &Module) -> AuditSummary {
+    let mut s = AuditSummary::default();
+    for item in &m.program().items {
+        let id = item.block_id();
         match item {
             Item::Fn(f) => {
-                total_fns += 1;
-                total_contracts += f.requires.len() + f.ensures.len();
-                let bid = item.block_id();
+                s.total_contracts += f.requires.len() + f.ensures.len();
+                if f.span.file == 0 && f.name != "main" {
+                    let (direct, indirect) = m.tests_of(&id);
+                    if direct.is_empty() && indirect.is_empty() {
+                        s.untested_fns.push(id.clone());
+                    }
+                    if f.requires.is_empty() && f.ensures.is_empty() {
+                        s.uncontracted_fns.push(id.clone());
+                    }
+                }
                 if f.capabilities.is_empty() {
-                    pure_fns.push(bid);
+                    s.pure_fns.push(id);
                 } else {
-                    let caps: Vec<String> = f
-                        .capabilities
-                        .iter()
-                        .map(|c| {
-                            let s = c.as_str().to_string();
-                            capability_footprint.insert(s.clone());
-                            s
-                        })
-                        .collect();
-                    effectful_fns.push((bid, caps));
+                    let caps: Vec<String> = f.capabilities.iter().map(|c| c.as_str().to_string()).collect();
+                    s.capability_footprint.extend(caps.iter().cloned());
+                    s.effectful_fns.push((id, caps));
                 }
             }
-            Item::Test(_) => {
-                total_tests += 1;
-            }
+            Item::Test(_) => s.total_tests += 1,
             _ => {}
         }
     }
-
-    AuditSummary {
-        total_fns,
-        pure_fns,
-        effectful_fns,
-        total_contracts,
-        total_tests,
-        capability_footprint,
-    }
+    s
 }

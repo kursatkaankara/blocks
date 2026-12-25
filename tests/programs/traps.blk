@@ -1,0 +1,75 @@
+module tests.traps
+
+# Every run-time failure, selected by the first command-line argument.
+
+type Box
+    items: List[Int]
+end
+
+fn positive(n: Int) -> Int
+    require n > 0
+
+    return n
+end
+
+fn reasoned(n: Int) -> Int
+    require n > 0 else "n must be positive, got ${n}"
+
+    return n
+end
+
+fn broken(n: Int) -> Int
+    ensure result > n
+
+    return n
+end
+
+fn grown(inout n: Int, by: Int)
+    ensure n > old(n)
+
+    n += by
+end
+
+fn main() -> Unit ! Str uses io, env
+    let xs = [1, 2, 3]
+    let zero = len(args()) - 1
+    let big = 9223372036854775807 - zero
+    let low = -9223372036854775807 - 1
+    mut b = Box(items: xs)
+    println("start")
+    match unwrap_or(get(args(), 0), "")
+        case "add" => println(big + 1)
+        case "sub" => println(low - 1)
+        case "mul" => println(big * 2)
+        case "div" => println(1 / zero)
+        case "divmin" => println(low / (zero - 1))
+        case "mod" => println(1 % zero)
+        case "neg" => println(-low)
+        case "abs" => println(abs(low))
+        case "pow" => println(pow(10, 19 + zero))
+        case "powneg" => println(pow(2, zero - 1))
+        case "sum" => println(sum([big, 1]))
+        case "index" => println(xs[3 + zero])
+        case "indexneg" => println(xs[zero - 1])
+        case "set" => b.items[7] = 1
+        case "insert" => insert(inout b.items, 9, 1)
+        case "remove" => println(remove_at(inout b.items, 3))
+        case "toint" => println(to_int(1.0e30))
+        case "nan" => println(to_int(0.0 / to_float(zero)))
+        case "limit" => println(len(repeat(0, 999999999999)))
+        case "require" => println(positive(zero))
+        case "reasoned" => println(reasoned(zero - 3))
+        case "ensure" => println(broken(zero))
+        case "old" =>
+            mut n = 5
+            grown(inout n, zero)
+        case "assert" =>
+            let want = 4
+            assert len(xs) == want, "wrong size"
+        case "assertbool" => assert contains(xs, 9)
+        case "asserteq" => assert_eq(xs, [1, 2])
+        case "err" => return err "gave up"
+        case _ => println("no trap")
+    end
+    return ok ()
+end

@@ -1,10 +1,14 @@
 use crate::ast::*;
+use crate::lexer::Comment;
 
 /// Canonical Blocks Formatter & Semantic Block Hasher.
-/// Guarantees 100% deterministic formatting (eliminating LLM style drift)
-/// and computes a whitespace/comment-invariant 64-bit FNV-1a semantic hash per block.
+///
+/// Two guarantees matter more than looks:
+/// * `parse(format(p))` is the same program as `p` (parentheses, escapes and comments survive);
+/// * formatting is idempotent, so agents and humans never fight over style.
 pub fn format_program(prog: &Program) -> String {
     let mut out = String::new();
+    push_comments(&mut out, &prog.header_comments, 0);
     if let Some(m) = &prog.module_name {
         out.push_str(&format!("module {m}\n\n"));
     }
@@ -16,16 +20,27 @@ pub fn format_program(prog: &Program) -> String {
     }
 
     for (idx, item) in prog.items.iter().enumerate() {
-        out.push_str(&format_item(item));
-        if idx + 1 < prog.items.len() {
+        if idx > 0 {
             out.push('\n');
         }
+        out.push_str(&format_item(item));
+    }
+    if !prog.footer_comments.is_empty() {
+        if !prog.items.is_empty() {
+            out.push('\n');
+        }
+        push_comments(&mut out, &prog.footer_comments, 0);
+    }
+    while out.ends_with("\n\n") {
+        out.pop();
     }
     out
 }
 
+/// Formats one top-level block, including the comments attached to it.
 pub fn format_item(item: &Item) -> String {
     let mut out = String::new();
+    push_comments(&mut out, item.leading_comments(), 0);
     match item {
         Item::Const(c) => {
             out.push_str(&format!(
@@ -37,22 +52,20 @@ pub fn format_item(item: &Item) -> String {
         }
         Item::Type(t) => {
             out.push_str(&format!("type {}\n", t.name));
-            if let Some(intent) = &t.intent {
-                out.push_str(&format!("    intent {}\n", quote_str(intent)));
-            }
+            push_intent(&mut out, &t.intent);
             for f in &t.fields {
-                out.push_str(&format!("    {}: {}\n", f.name, f.ty.display()));
+                let line = format!("{}: {}", f.name, f.ty.display());
+                push_commented_line(&mut out, &line, &f.comments);
             }
+            push_comments(&mut out, &t.tail_comments, 1);
             out.push_str("end\n");
         }
         Item::Enum(e) => {
             out.push_str(&format!("enum {}\n", e.name));
-            if let Some(intent) = &e.intent {
-                out.push_str(&format!("    intent {}\n", quote_str(intent)));
-            }
+            push_intent(&mut out, &e.intent);
             for v in &e.variants {
-                if v.fields.is_empty() {
-                    out.push_str(&format!("    {}\n", v.name));
+                let line = if v.fields.is_empty() {
+                    v.name.clone()
                 } else {
                     let fs: Vec<String> = v
                         .fields
@@ -65,46 +78,48 @@ pub fn format_item(item: &Item) -> String {
                             }
                         })
                         .collect();
-                    out.push_str(&format!("    {}({})\n", v.name, fs.join(", ")));
-                }
+                    format!("{}({})", v.name, fs.join(", "))
+                };
+                push_commented_line(&mut out, &line, &v.comments);
             }
+            push_comments(&mut out, &e.tail_comments, 1);
             out.push_str("end\n");
         }
         Item::Fn(f) => {
             out.push_str(&format_fn_signature(f));
             out.push('\n');
-            if let Some(intent) = &f.intent {
-                out.push_str(&format!("    intent {}\n", quote_str(intent)));
-            }
+            push_intent(&mut out, &f.intent);
             for r in &f.requires {
+                push_comments(&mut out, &r.comments, 1);
+                out.push_str(&format!("    require {}", expr_at(&r.cond, P_PIPE, 1)));
                 if let Some(err_e) = &r.else_err {
-                    out.push_str(&format!(
-                        "    require {} else {}\n",
-                        format_expr(&r.cond, 1),
-                        format_expr(err_e, 1)
-                    ));
-                } else {
-                    out.push_str(&format!("    require {}\n", format_expr(&r.cond, 1)));
+                    out.push_str(&format!(" else {}", format_expr(err_e, 1)));
                 }
-            }
-            for e in &f.ensures {
-                out.push_str(&format!("    ensure {}\n", format_expr(&e.cond, 1)));
-            }
-            if (f.intent.is_some() || !f.requires.is_empty() || !f.ensures.is_empty())
-                && !f.body.is_empty()
-            {
                 out.push('\n');
             }
-            for s in &f.body {
-                format_stmt(&mut out, s, 1);
+            for e in &f.ensures {
+                push_comments(&mut out, &e.comments, 1);
+                out.push_str(&format!("    ensure {}\n", expr_at(&e.cond, P_PIPE, 1)));
             }
+            let has_header = f.intent.is_some() || !f.requires.is_empty() || !f.ensures.is_empty();
+            // A comment trailing the last header line stays on that line.
+            let trailing = f
+                .body
+                .iter()
+                .take_while(|s| matches!(s, Stmt::Comment(c) if c.trailing))
+                .count();
+            format_stmts(&mut out, &f.body[..trailing], 1);
+            if has_header && f.body.len() > trailing {
+                out.push('\n');
+            }
+            format_stmts(&mut out, &f.body[trailing..], 1);
             out.push_str("end\n");
         }
         Item::Test(t) => {
-            out.push_str(&format!("test {}\n", quote_str(&t.name)));
-            for s in &t.body {
-                format_stmt(&mut out, s, 1);
-            }
+            out.push_str(&format!("test {}", quote_str(&t.name)));
+            push_uses(&mut out, &t.capabilities);
+            out.push('\n');
+            format_stmts(&mut out, &t.body, 1);
             out.push_str("end\n");
         }
     }
@@ -116,11 +131,8 @@ pub fn format_fn_signature(f: &FnDecl) -> String {
         .params
         .iter()
         .map(|p| {
-            if p.is_inout {
-                format!("inout {}: {}", p.name, p.ty.display())
-            } else {
-                format!("{}: {}", p.name, p.ty.display())
-            }
+            let inout = if p.is_inout { "inout " } else { "" };
+            format!("{inout}{}: {}", p.name, p.ty.display())
         })
         .collect();
 
@@ -128,30 +140,90 @@ pub fn format_fn_signature(f: &FnDecl) -> String {
     if f.ret_ty != TypeExpr::Unit {
         sig.push_str(&format!(" -> {}", f.ret_ty.display()));
     }
-    if !f.capabilities.is_empty() {
-        let caps: Vec<&str> = f.capabilities.iter().map(|c| c.as_str()).collect();
-        sig.push_str(&format!(" uses {}", caps.join(", ")));
-    }
+    push_uses(&mut sig, &f.capabilities);
     sig
 }
 
+/// Whitespace- and comment-invariant 64-bit FNV-1a hash of a block.
 pub fn semantic_hash_item(item: &Item) -> String {
-    let canonical = format_item(item);
+    let mut bare = item.clone();
+    strip_item_comments(&mut bare);
     let mut hash: u64 = 0xcbf29ce484222325;
-    for b in canonical.as_bytes() {
+    for b in format_item(&bare).as_bytes() {
         hash ^= *b as u64;
         hash = hash.wrapping_mul(0x100000001b3);
     }
     format!("{:016x}", hash)
 }
 
+fn push_uses(out: &mut String, caps: &[Capability]) {
+    if !caps.is_empty() {
+        let names: Vec<&str> = caps.iter().map(|c| c.as_str()).collect();
+        out.push_str(&format!(" uses {}", names.join(", ")));
+    }
+}
+
+fn push_intent(out: &mut String, intent: &Option<String>) {
+    if let Some(intent) = intent {
+        out.push_str(&format!("    intent {}\n", quote_str(intent)));
+    }
+}
+
+fn comment_line(c: &Comment) -> String {
+    let text = c.text.trim();
+    if text.is_empty() {
+        "#".to_string()
+    } else {
+        format!("# {text}")
+    }
+}
+
+fn push_comments(out: &mut String, comments: &[Comment], indent: usize) {
+    for c in comments {
+        out.push_str(&format!("{}{}\n", indent_str(indent), comment_line(c)));
+    }
+}
+
+fn push_commented_line(out: &mut String, line: &str, comments: &[Comment]) {
+    let (trailing, leading): (Vec<Comment>, Vec<Comment>) =
+        comments.iter().cloned().partition(|c| c.trailing);
+    push_comments(out, &leading, 1);
+    out.push_str(&format!("    {line}\n"));
+    trailing.iter().for_each(|c| push_trailing(out, c));
+}
+
+/// Puts a comment at the end of the line written last.
+fn push_trailing(out: &mut String, c: &Comment) {
+    if out.ends_with('\n') {
+        out.pop();
+    }
+    out.push_str(&format!("  {}\n", comment_line(c)));
+}
+
 fn indent_str(level: usize) -> String {
     "    ".repeat(level)
 }
 
+fn format_stmts(out: &mut String, stmts: &[Stmt], indent: usize) {
+    for s in stmts {
+        format_stmt(out, s, indent);
+    }
+}
+
 fn format_stmt(out: &mut String, stmt: &Stmt, indent: usize) {
+    if let Stmt::Comment(c) = stmt {
+        if c.trailing {
+            push_trailing(out, c);
+        } else {
+            push_comments(out, std::slice::from_ref(c), indent);
+        }
+        return;
+    }
+
     let pad = indent_str(indent);
+    out.push_str(&pad);
     match stmt {
+        Stmt::Comment(_) => {}
         Stmt::Let {
             name,
             ty,
@@ -160,31 +232,18 @@ fn format_stmt(out: &mut String, stmt: &Stmt, indent: usize) {
             ..
         } => {
             let kw = if *is_mut { "mut" } else { "let" };
-            if let Some(t) = ty {
-                out.push_str(&format!(
-                    "{pad}{kw} {name}: {} = {}\n",
-                    t.display(),
-                    format_expr(value, indent)
-                ));
-            } else {
-                out.push_str(&format!(
-                    "{pad}{kw} {name} = {}\n",
-                    format_expr(value, indent)
-                ));
-            }
+            let ann = ty
+                .as_ref()
+                .map(|t| format!(": {}", t.display()))
+                .unwrap_or_default();
+            out.push_str(&format!("{kw} {name}{ann} = {}\n", format_expr(value, indent)));
         }
         Stmt::Assign {
             target, op, value, ..
         } => {
-            let tgt = match target {
-                AssignTarget::Var(v) => v.clone(),
-                AssignTarget::Field { base, field } => format!("{base}.{field}"),
-                AssignTarget::Index { base, index } => {
-                    format!("{base}[{}]", format_expr(index, indent))
-                }
-            };
             out.push_str(&format!(
-                "{pad}{tgt} {} {}\n",
+                "{} {} {}\n",
+                format_expr(target, indent),
                 op.as_str(),
                 format_expr(value, indent)
             ));
@@ -195,25 +254,21 @@ fn format_stmt(out: &mut String, stmt: &Stmt, indent: usize) {
             ..
         } => {
             for (idx, (cond, body)) in branches.iter().enumerate() {
-                let kw = if idx == 0 { "if" } else { "elif" };
-                out.push_str(&format!("{pad}{kw} {}\n", format_expr(cond, indent)));
-                for s in body {
-                    format_stmt(out, s, indent + 1);
+                if idx > 0 {
+                    out.push_str(&format!("{pad}el"));
                 }
+                out.push_str(&format!("if {}\n", expr_at(cond, P_PIPE, indent)));
+                format_stmts(out, body, indent + 1);
             }
             if let Some(eb) = else_body {
                 out.push_str(&format!("{pad}else\n"));
-                for s in eb {
-                    format_stmt(out, s, indent + 1);
-                }
+                format_stmts(out, eb, indent + 1);
             }
             out.push_str(&format!("{pad}end\n"));
         }
         Stmt::While { cond, body, .. } => {
-            out.push_str(&format!("{pad}while {}\n", format_expr(cond, indent)));
-            for s in body {
-                format_stmt(out, s, indent + 1);
-            }
+            out.push_str(&format!("while {}\n", expr_at(cond, P_PIPE, indent)));
+            format_stmts(out, body, indent + 1);
             out.push_str(&format!("{pad}end\n"));
         }
         Stmt::ForRange {
@@ -226,71 +281,179 @@ fn format_stmt(out: &mut String, stmt: &Stmt, indent: usize) {
         } => {
             let op = if *inclusive { "..=" } else { ".." };
             out.push_str(&format!(
-                "{pad}for {var} in {}{op}{}\n",
-                format_expr(start, indent),
-                format_expr(end, indent)
+                "for {var} in {}{op}{}\n",
+                expr_at(start, P_PIPE, indent),
+                expr_at(end, P_PIPE, indent)
             ));
-            for s in body {
-                format_stmt(out, s, indent + 1);
-            }
+            format_stmts(out, body, indent + 1);
             out.push_str(&format!("{pad}end\n"));
         }
         Stmt::ForIn {
             var, iter, body, ..
         } => {
-            out.push_str(&format!(
-                "{pad}for {var} in {}\n",
-                format_expr(iter, indent)
-            ));
-            for s in body {
-                format_stmt(out, s, indent + 1);
-            }
+            out.push_str(&format!("for {var} in {}\n", expr_at(iter, P_PIPE, indent)));
+            format_stmts(out, body, indent + 1);
             out.push_str(&format!("{pad}end\n"));
         }
         Stmt::Return { value, .. } => match value {
-            Some(v) => out.push_str(&format!("{pad}return {}\n", format_expr(v, indent))),
-            None => out.push_str(&format!("{pad}return\n")),
+            Some(v) => out.push_str(&format!("return {}\n", format_expr(v, indent))),
+            None => out.push_str("return\n"),
         },
         Stmt::Assert { cond, message, .. } => {
+            out.push_str(&format!("assert {}", expr_at(cond, P_PIPE, indent)));
             if let Some(m) = message {
-                out.push_str(&format!(
-                    "{pad}assert {} else {}\n",
-                    format_expr(cond, indent),
-                    format_expr(m, indent)
-                ));
-            } else {
-                out.push_str(&format!("{pad}assert {}\n", format_expr(cond, indent)));
+                out.push_str(&format!(" else {}", format_expr(m, indent)));
             }
+            out.push('\n');
         }
-        Stmt::Break(_) => out.push_str(&format!("{pad}break\n")),
-        Stmt::Continue(_) => out.push_str(&format!("{pad}continue\n")),
-        Stmt::Expr(e) => out.push_str(&format!("{pad}{}\n", format_expr(e, indent))),
+        Stmt::Break(_) => out.push_str("break\n"),
+        Stmt::Continue(_) => out.push_str("continue\n"),
+        Stmt::Expr(e) => out.push_str(&format!("{}\n", format_expr(e, indent))),
+    }
+}
+
+// ---- Expressions ----
+//
+// Every expression has a binding strength; an operand is parenthesized exactly when it binds weaker
+// than its position requires. The levels mirror the parser's recursive-descent chain.
+
+const P_IF: u8 = 0;
+const P_PIPE: u8 = 1;
+const P_OR: u8 = 2;
+const P_AND: u8 = 3;
+const P_NOT: u8 = 4;
+const P_CMP: u8 = 5;
+const P_WRAP: u8 = 6;
+const P_ADD: u8 = 7;
+const P_MUL: u8 = 8;
+const P_NEG: u8 = 9;
+const P_POSTFIX: u8 = 10;
+const P_PRIMARY: u8 = 11;
+
+/// Lines wider than this are broken at list/argument/pipeline/`and`/`or` boundaries.
+const MAX_WIDTH: usize = 100;
+
+fn bin_prec(op: BinOp) -> u8 {
+    match op {
+        BinOp::Or => P_OR,
+        BinOp::And => P_AND,
+        BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => P_CMP,
+        BinOp::Add | BinOp::Sub => P_ADD,
+        BinOp::Mul | BinOp::Div | BinOp::Mod => P_MUL,
+    }
+}
+
+fn prec(expr: &Expr) -> u8 {
+    match &expr.kind {
+        ExprKind::IfExpr { .. } => P_IF,
+        ExprKind::Pipe { .. } => P_PIPE,
+        ExprKind::Binary { op, .. } => bin_prec(*op),
+        ExprKind::Unary { op: UnaryOp::Not, .. } => P_NOT,
+        ExprKind::Unary { op: UnaryOp::Neg, .. } => P_NEG,
+        ExprKind::OkWrap(_) | ExprKind::ErrWrap(_) | ExprKind::SomeWrap(_) => P_WRAP,
+        ExprKind::IntLit(n) if *n < 0 => P_NEG,
+        ExprKind::FloatLit(f) if f.is_sign_negative() => P_NEG,
+        ExprKind::Try(_)
+        | ExprKind::Field { .. }
+        | ExprKind::Index { .. }
+        | ExprKind::WithUpdate { .. } => P_POSTFIX,
+        _ => P_PRIMARY,
     }
 }
 
 pub fn format_expr(expr: &Expr, indent: usize) -> String {
+    expr_at(expr, P_IF, indent)
+}
+
+/// One-line rendering (only `match` ever spans lines), used in messages and interface listings.
+pub fn format_expr_flat(expr: &Expr) -> String {
+    render(expr, 0, false)
+}
+
+fn expr_at(expr: &Expr, min_prec: u8, indent: usize) -> String {
+    let flat = operand(expr, min_prec, indent, false);
+    if flat.contains('\n') || indent * 4 + flat.chars().count() <= MAX_WIDTH {
+        return flat;
+    }
+    operand(expr, min_prec, indent, true)
+}
+
+/// Renders `expr` as an operand that must bind at least as tightly as `min_prec`.
+fn operand(expr: &Expr, min_prec: u8, indent: usize, wrap: bool) -> String {
+    let s = render(expr, indent, wrap);
+    if prec(expr) < min_prec {
+        format!("({s})")
+    } else {
+        s
+    }
+}
+
+fn delimited(open: &str, items: &[&dyn Fn(usize) -> String], close: &str, indent: usize, wrap: bool) -> String {
+    if !wrap || items.is_empty() {
+        let inner: Vec<String> = items.iter().map(|f| f(indent)).collect();
+        return format!("{open}{}{close}", inner.join(", "));
+    }
+    let pad = indent_str(indent + 1);
+    let mut out = format!("{open}\n");
+    for f in items {
+        out.push_str(&format!("{pad}{},\n", f(indent + 1)));
+    }
+    out.push_str(&format!("{}{close}", indent_str(indent)));
+    out
+}
+
+fn render(expr: &Expr, indent: usize, wrap: bool) -> String {
+    // Nested value: re-measured on its own when the parent is being broken over several lines.
+    let sub = |e: &Expr, ind: usize| {
+        if wrap {
+            format_expr(e, ind)
+        } else {
+            operand(e, P_IF, ind, false)
+        }
+    };
+    let named = |fields: &[(String, Expr)], open: &str| {
+        let fs: Vec<Box<dyn Fn(usize) -> String>> = fields
+            .iter()
+            .map(|(n, v)| -> Box<dyn Fn(usize) -> String> {
+                let (n, v) = (n.clone(), v.clone());
+                Box::new(move |ind| {
+                    let vs = if wrap { format_expr(&v, ind) } else { operand(&v, P_IF, ind, false) };
+                    format!("{n}: {vs}")
+                })
+            })
+            .collect();
+        let refs: Vec<&dyn Fn(usize) -> String> = fs.iter().map(|b| b.as_ref()).collect();
+        delimited(open, &refs, ")", indent, wrap)
+    };
+    let call_args = |args: &[CallArg], open: &str| {
+        let fs: Vec<_> = args
+            .iter()
+            .map(|a| {
+                let sub = &sub;
+                move |ind: usize| {
+                    let inout = if a.is_inout { "inout " } else { "" };
+                    format!("{inout}{}", sub(&a.expr, ind))
+                }
+            })
+            .collect();
+        let refs: Vec<&dyn Fn(usize) -> String> =
+            fs.iter().map(|f| f as &dyn Fn(usize) -> String).collect();
+        delimited(open, &refs, ")", indent, wrap)
+    };
+
     match &expr.kind {
         ExprKind::UnitLit => "()".to_string(),
         ExprKind::IntLit(n) => n.to_string(),
-        ExprKind::FloatLit(f) => {
-            let s = format!("{f}");
-            if s.contains('.') {
-                s
-            } else {
-                format!("{s}.0")
-            }
-        }
-        ExprKind::BoolLit(b) => if *b { "true" } else { "false" }.to_string(),
+        ExprKind::FloatLit(f) => format_float_literal(*f),
+        ExprKind::BoolLit(b) => b.to_string(),
         ExprKind::StrLit(s) => quote_str(s),
         ExprKind::InterpStr(parts) => {
             let mut out = String::from("\"");
             for p in parts {
                 match p {
-                    InterpPart::Literal(lit) => out.push_str(&escape_str_body(lit, true)),
+                    InterpPart::Literal(lit) => out.push_str(&escape_str_body(lit)),
                     InterpPart::Expr(e) => {
-                        out.push_str("${");
-                        out.push_str(&format_expr(e, indent));
-                        out.push('}');
+                        out.push_str(&format!("${{{}}}", operand(e, P_IF, indent, false)));
                     }
                 }
             }
@@ -300,123 +463,140 @@ pub fn format_expr(expr: &Expr, indent: usize) -> String {
         ExprKind::NoneLit => "none".to_string(),
         ExprKind::Ident(s) => s.clone(),
         ExprKind::ListLit(items) => {
-            let inner: Vec<String> = items.iter().map(|e| format_expr(e, indent)).collect();
-            format!("[{}]", inner.join(", "))
+            let fs: Vec<_> = items
+                .iter()
+                .map(|e| {
+                    let sub = &sub;
+                    move |ind: usize| sub(e, ind)
+                })
+                .collect();
+            let refs: Vec<&dyn Fn(usize) -> String> =
+                fs.iter().map(|f| f as &dyn Fn(usize) -> String).collect();
+            delimited("[", &refs, "]", indent, wrap)
         }
         ExprKind::MapLit(entries) => {
-            let inner: Vec<String> = entries
+            let fs: Vec<_> = entries
                 .iter()
-                .map(|(k, v)| format!("{}: {}", format_expr(k, indent), format_expr(v, indent)))
+                .map(|(k, v)| {
+                    let sub = &sub;
+                    move |ind: usize| format!("{}: {}", sub(k, ind), sub(v, ind))
+                })
                 .collect();
-            format!("#{{{}}}", inner.join(", "))
+            let refs: Vec<&dyn Fn(usize) -> String> =
+                fs.iter().map(|f| f as &dyn Fn(usize) -> String).collect();
+            delimited("#{", &refs, "}", indent, wrap)
         }
-        ExprKind::OkWrap(e) => format!("ok {}", wrap_if_needed(e, indent)),
-        ExprKind::ErrWrap(e) => format!("err {}", wrap_if_needed(e, indent)),
-        ExprKind::SomeWrap(e) => format!("some {}", wrap_if_needed(e, indent)),
-        ExprKind::Unary { op, expr: inner } => {
-            let inner_s = match inner.kind {
-                ExprKind::Binary { .. } | ExprKind::IfExpr { .. } | ExprKind::Pipe { .. } => {
-                    format!("({})", format_expr(inner, indent))
-                }
-                _ => format_expr(inner, indent),
-            };
-            match op {
-                UnaryOp::Neg => format!("-{inner_s}"),
-                UnaryOp::Not => format!("not {inner_s}"),
+        ExprKind::OkWrap(e) => format!("ok {}", operand(e, P_WRAP, indent, wrap)),
+        ExprKind::ErrWrap(e) => format!("err {}", operand(e, P_WRAP, indent, wrap)),
+        ExprKind::SomeWrap(e) => format!("some {}", operand(e, P_WRAP, indent, wrap)),
+        ExprKind::Unary { op, expr: inner } => match op {
+            UnaryOp::Neg => format!("-{}", operand(inner, P_POSTFIX, indent, wrap)),
+            // `not (a == b)` keeps its parentheses purely for the human reader.
+            UnaryOp::Not => {
+                let min = if prec(inner) == P_CMP { P_WRAP } else { P_NOT };
+                format!("not {}", operand(inner, min, indent, wrap))
             }
-        }
+        },
         ExprKind::Binary { op, lhs, rhs } => {
-            let ls = format_operand(lhs, *op, false, indent);
-            let rs = format_operand(rhs, *op, true, indent);
-            format!("{ls} {} {rs}", op.as_str())
+            let p = bin_prec(*op);
+            // Comparisons do not chain; every other operator is left-associative.
+            let lhs_min = if p == P_CMP { P_CMP + 1 } else { p };
+            let ls = operand(lhs, lhs_min, indent, wrap);
+            let rs = operand(rhs, p + 1, indent, wrap);
+            let sep = if wrap && matches!(op, BinOp::And | BinOp::Or) {
+                format!("\n{}", indent_str(indent + 1))
+            } else {
+                " ".to_string()
+            };
+            format!("{ls}{sep}{} {rs}", op.as_str())
         }
-        ExprKind::Try(inner) => format!("{}?", format_expr(inner, indent)),
-        ExprKind::Field { base, field } => format!("{}.{field}", format_expr(base, indent)),
-        ExprKind::Index { base, index } => {
-            format!("{}[{}]", format_expr(base, indent), format_expr(index, indent))
+        ExprKind::Try(inner) => format!("{}?", operand(inner, P_POSTFIX, indent, wrap)),
+        ExprKind::Field { base, field } => {
+            format!("{}.{field}", operand(base, P_POSTFIX, indent, wrap))
         }
-        ExprKind::StructInit { type_name, fields } => {
-            let fs: Vec<String> = fields
-                .iter()
-                .map(|(n, v)| format!("{n}: {}", format_expr(v, indent)))
-                .collect();
-            format!("{type_name}({})", fs.join(", "))
-        }
+        ExprKind::Index { base, index } => format!(
+            "{}[{}]",
+            operand(base, P_POSTFIX, indent, wrap),
+            operand(index, P_IF, indent, false)
+        ),
+        ExprKind::StructInit { type_name, fields } => named(fields, &format!("{type_name}(")),
         ExprKind::WithUpdate { base, updates } => {
-            let us: Vec<String> = updates
-                .iter()
-                .map(|(n, v)| format!("{n}: {}", format_expr(v, indent)))
-                .collect();
-            format!("{} with ({})", format_expr(base, indent), us.join(", "))
+            let bs = operand(base, P_POSTFIX, indent, false);
+            named(updates, &format!("{bs} with ("))
         }
         ExprKind::EnumInit {
             enum_name,
             variant,
             args,
         } => {
-            let as_: Vec<String> = args
+            let fs: Vec<_> = args
                 .iter()
-                .map(|(label, v)| match label {
-                    Some(l) => format!("{l}: {}", format_expr(v, indent)),
-                    None => format_expr(v, indent),
-                })
-                .collect();
-            format!("{enum_name}.{variant}({})", as_.join(", "))
-        }
-        ExprKind::Call { callee, args } => {
-            let as_: Vec<String> = args
-                .iter()
-                .map(|a| {
-                    if a.is_inout {
-                        format!("inout {}", format_expr(&a.expr, indent))
-                    } else {
-                        format_expr(&a.expr, indent)
+                .map(|(label, v)| {
+                    let sub = &sub;
+                    move |ind: usize| match label {
+                        Some(l) => format!("{l}: {}", sub(v, ind)),
+                        None => sub(v, ind),
                     }
                 })
                 .collect();
-            format!("{callee}({})", as_.join(", "))
+            let refs: Vec<&dyn Fn(usize) -> String> =
+                fs.iter().map(|f| f as &dyn Fn(usize) -> String).collect();
+            delimited(&format!("{enum_name}.{variant}("), &refs, ")", indent, wrap)
         }
+        ExprKind::Call { callee, args } => call_args(args, &format!("{callee}(")),
         ExprKind::IfExpr {
             cond,
             then_expr,
             else_expr,
-        } => format!(
-            "if {} then {} else {}",
-            format_expr(cond, indent),
-            format_expr(then_expr, indent),
-            format_expr(else_expr, indent)
-        ),
+        } => {
+            let sep = if wrap {
+                format!("\n{}", indent_str(indent + 1))
+            } else {
+                " ".to_string()
+            };
+            format!(
+                "if {}{sep}then {}{sep}else {}",
+                operand(cond, P_PIPE, indent, false),
+                operand(then_expr, P_PIPE, indent + 1, false),
+                operand(else_expr, P_IF, indent + 1, false)
+            )
+        }
         ExprKind::Match { scrutinee, arms } => {
-            let mut out = format!("match {}\n", format_expr(scrutinee, indent));
+            let mut out = format!("match {}\n", operand(scrutinee, P_PIPE, indent, false));
             let arm_pad = indent_str(indent + 1);
             for arm in arms {
-                let pat = format_pattern(&arm.pattern);
-                if arm.body.len() == 1 {
-                    if let Stmt::Expr(e) = &arm.body[0] {
-                        out.push_str(&format!(
-                            "{arm_pad}case {pat} => {}\n",
-                            format_expr(e, indent + 1)
-                        ));
-                        continue;
+                out.push_str(&format!("{arm_pad}case {} =>", format_pattern(&arm.pattern)));
+                match arm.body.as_slice() {
+                    [Stmt::Expr(e)] => {
+                        out.push_str(&format!(" {}\n", format_expr(e, indent + 1)));
                     }
-                }
-                out.push_str(&format!("{arm_pad}case {pat} =>\n"));
-                for s in &arm.body {
-                    format_stmt(&mut out, s, indent + 2);
+                    [Stmt::Expr(e), Stmt::Comment(c)] if c.trailing => {
+                        out.push_str(&format!(" {}\n", format_expr(e, indent + 1)));
+                        push_trailing(&mut out, c);
+                    }
+                    body => {
+                        out.push('\n');
+                        format_stmts(&mut out, body, indent + 2);
+                    }
                 }
             }
             out.push_str(&format!("{}end", indent_str(indent)));
             out
         }
         ExprKind::Pipe { lhs, stage } => {
-            let ls = format_expr(lhs, indent);
+            // A broken pipeline puts every stage on its own line.
+            let ls = operand(lhs, P_PIPE, indent, wrap && matches!(lhs.kind, ExprKind::Pipe { .. }));
+            let stage_indent = if wrap { indent + 1 } else { indent };
+            let lambda = |name: &str, params: String, body: &Expr| {
+                format!("{name}(|{params}| {})", operand(body, P_IF, stage_indent, false))
+            };
             let ss = match stage {
-                PipeStage::Filter { param, body } => {
-                    format!("filter(|{param}| {})", format_expr(body, indent))
-                }
-                PipeStage::Map { param, body } => {
-                    format!("map(|{param}| {})", format_expr(body, indent))
-                }
+                PipeStage::Filter { param, body } => lambda("filter", param.clone(), body),
+                PipeStage::Map { param, body } => lambda("map", param.clone(), body),
+                PipeStage::Any { param, body } => lambda("any", param.clone(), body),
+                PipeStage::All { param, body } => lambda("all", param.clone(), body),
+                PipeStage::Find { param, body } => lambda("find", param.clone(), body),
+                PipeStage::SortBy { param, body } => lambda("sort_by", param.clone(), body),
                 PipeStage::Fold {
                     init,
                     acc_param,
@@ -424,76 +604,45 @@ pub fn format_expr(expr: &Expr, indent: usize) -> String {
                     body,
                 } => format!(
                     "fold({}, |{acc_param}, {item_param}| {})",
-                    format_expr(init, indent),
-                    format_expr(body, indent)
+                    operand(init, P_IF, stage_indent, false),
+                    operand(body, P_IF, stage_indent, false)
                 ),
-                PipeStage::Any { param, body } => {
-                    format!("any(|{param}| {})", format_expr(body, indent))
-                }
-                PipeStage::All { param, body } => {
-                    format!("all(|{param}| {})", format_expr(body, indent))
-                }
-                PipeStage::Find { param, body } => {
-                    format!("find(|{param}| {})", format_expr(body, indent))
-                }
                 PipeStage::Call { callee, extra_args } => {
-                    let as_: Vec<String> = extra_args
+                    let args: Vec<String> = extra_args
                         .iter()
                         .map(|a| {
-                            if a.is_inout {
-                                format!("inout {}", format_expr(&a.expr, indent))
-                            } else {
-                                format_expr(&a.expr, indent)
-                            }
+                            let inout = if a.is_inout { "inout " } else { "" };
+                            format!("{inout}{}", operand(&a.expr, P_IF, stage_indent, false))
                         })
                         .collect();
-                    format!("{callee}({})", as_.join(", "))
+                    format!("{callee}({})", args.join(", "))
                 }
             };
-            format!("{ls} |> {ss}")
+            if wrap {
+                format!("{ls}\n{}|> {ss}", indent_str(indent + 1))
+            } else {
+                format!("{ls} |> {ss}")
+            }
         }
     }
 }
 
-fn bin_prec(op: BinOp) -> u8 {
-    match op {
-        BinOp::Or => 1,
-        BinOp::And => 2,
-        BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => 3,
-        BinOp::Add | BinOp::Sub => 4,
-        BinOp::Mul | BinOp::Div | BinOp::Mod => 5,
+fn format_float_literal(f: f64) -> String {
+    let s = format!("{f:?}");
+    // `{:?}` picks the shortest round-tripping form (`1e300`, `0.1`); Blocks floats need digits
+    // around the point, so `1e300` becomes `1.0e300`.
+    match s.split_once('e') {
+        Some((mantissa, exp)) if !mantissa.contains('.') => format!("{mantissa}.0e{exp}"),
+        _ => s,
     }
 }
 
-fn format_operand(expr: &Expr, parent: BinOp, is_rhs: bool, indent: usize) -> String {
-    if let ExprKind::Binary { op: child, .. } = expr.kind {
-        let p = bin_prec(parent);
-        let c = bin_prec(child);
-        if c < p || (is_rhs && c == p && matches!(parent, BinOp::Sub | BinOp::Div | BinOp::Mod)) {
-            return format!("({})", format_expr(expr, indent));
-        }
-    }
-    format_expr(expr, indent)
-}
-
-fn wrap_if_needed(expr: &Expr, indent: usize) -> String {
-    match expr.kind {
-        ExprKind::Binary { op, .. } if bin_prec(op) <= 3 => {
-            format!("({})", format_expr(expr, indent))
-        }
-        ExprKind::Pipe { .. } | ExprKind::IfExpr { .. } => {
-            format!("({})", format_expr(expr, indent))
-        }
-        _ => format_expr(expr, indent),
-    }
-}
-
-fn format_pattern(pat: &Pattern) -> String {
+pub fn format_pattern(pat: &Pattern) -> String {
     match pat {
         Pattern::Wildcard(_) => "_".to_string(),
         Pattern::Bind(s, _) => s.clone(),
         Pattern::IntLit(n, _) => n.to_string(),
-        Pattern::BoolLit(b, _) => if *b { "true" } else { "false" }.to_string(),
+        Pattern::BoolLit(b, _) => b.to_string(),
         Pattern::StrLit(s, _) => quote_str(s),
         Pattern::NoneLit(_) => "none".to_string(),
         Pattern::Some(b, _) => format!("some({b})"),
@@ -514,7 +663,7 @@ fn format_pattern(pat: &Pattern) -> String {
     }
 }
 
-fn escape_str_body(s: &str, escape_dollar: bool) -> String {
+fn escape_str_body(s: &str) -> String {
     let mut out = String::new();
     let mut chars = s.chars().peekable();
     while let Some(ch) = chars.next() {
@@ -524,13 +673,16 @@ fn escape_str_body(s: &str, escape_dollar: bool) -> String {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
-            '$' if escape_dollar && chars.peek() == Some(&'{') => out.push_str("\\$"),
+            '\0' => out.push_str("\\0"),
+            '$' if chars.peek() == Some(&'{') => out.push_str("\\$"),
+            c if c.is_control() => out.push_str(&format!("\\u{{{:x}}}", c as u32)),
             c => out.push(c),
         }
     }
     out
 }
 
+/// Quotes `s` as a Blocks string literal.
 pub fn quote_str(s: &str) -> String {
-    format!("\"{}\"", escape_str_body(s, false))
+    format!("\"{}\"", escape_str_body(s))
 }

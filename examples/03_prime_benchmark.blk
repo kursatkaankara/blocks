@@ -57,7 +57,9 @@ fn main() uses io, time
     let primes = count_primes_sieve(1000000)
     let collatz = longest_collatz_checksum(300000)
     let elapsed = now_ms() - t0
-    println("primes<=1_000_000: ${primes} | collatz_checksum(300_000): ${collatz} | elapsed: ${elapsed}ms")
+    println(
+        "primes<=1_000_000: ${primes} | collatz_checksum(300_000): ${collatz} | elapsed: ${elapsed}ms",
+    )
 end
 
 test "compute_kernels_correctness"

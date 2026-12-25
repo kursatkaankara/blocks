@@ -4,6 +4,7 @@ import "geometry.blk"
 
 fn total_scene_area(shapes: List[Shape]) -> Float
     intent "Sum areas across all shapes in a scene via pipeline"
+    require shapes |> all(|s| is_valid(s))
     ensure result >= 0.0
 
     return shapes |> map(|s| area(s)) |> sum()

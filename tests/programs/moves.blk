@@ -1,0 +1,53 @@
+# `x = f(x)` must behave the same whether or not the old value is reused.
+
+type Node
+    v: Int
+    next: Node?
+end
+
+fn wrap(n: Node, keep: Bool) -> Node ! Str
+    mut cur = n
+    let before = cur
+    cur = Node(v: 1, next: some cur)
+    cur = if keep then cur else Node(v: 2, next: some cur)
+    cur = cur with (v: cur.v + 1)
+    cur = cur with (v: 9)
+    if before == cur
+        return err "changed the original"
+    end
+    return ok cur
+end
+
+fn text(n: Int) -> Str
+    mut s = ""
+    for i in 0..n
+        s = s + to_str(i)
+        s = "(" + s + ")"
+    end
+    s = if len(s) > 100 then s else s + s
+    return s
+end
+
+fn early(xs: List[Int]) -> Int ! Str
+    mut acc = [xs]
+    for x in xs
+        acc = [reverse(acc[0]), [parse_int(to_str(x))?]]
+        acc = [slice(acc[0], 0, 5)]
+    end
+    return ok len(acc)
+end
+
+fn main() uses io
+    println(wrap(Node(v: 0, next: none), true))
+    println(wrap(Node(v: 0, next: none), false))
+    println(text(4))
+    println(early([1, 2, 3]))
+    # Linear, not quadratic: 100_000 nodes and characters.
+    mut list = Node(v: 0, next: none)
+    mut line = ""
+    for i in 0..100_000
+        list = Node(v: i, next: some list)
+        line = line + "x"
+    end
+    println("${list.v} ${len(line)}")
+end
