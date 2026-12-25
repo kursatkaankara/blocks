@@ -2,7 +2,8 @@
 //!
 //! Every pure function is called with many small generated inputs. Inputs that violate its own
 //! `require` clauses are discarded; any other trap (a broken `ensure`, an index out of bounds, a
-//! division by zero, an overflow, a violated `require` of a callee) is a bug the author missed.
+//! division by zero, a violated `require` of a callee) is a bug the author missed.
+//! Integers stay small on purpose: otherwise every `a + b` would be reported as an overflow.
 //! Runs are fully deterministic, so a reported counterexample always reproduces.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};

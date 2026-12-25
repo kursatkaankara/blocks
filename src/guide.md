@@ -86,7 +86,7 @@ Lambdas are single expressions, exist only here, and cannot assign to outer vari
 
 ## Effects
 Functions are pure unless the header lists capabilities: `fn save(p: Str) -> Unit ! Str uses fs.write`.
-Capabilities: `io fs.read fs.write env time rand net`. Callers must list what their callees use. `test` blocks may use `io`, `time`, and `rand`.
+Capabilities: `io fs.read fs.write env time rand net`. Callers must list what their callees use. `test` blocks may use `io`, `time`, and `rand` freely and declare the others: `test "loads" uses fs.read`.
 The entry point is `fn main()` or `fn main() -> Unit ! Str`, without parameters.
 
 ## Contracts

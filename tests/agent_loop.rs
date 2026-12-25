@@ -299,3 +299,18 @@ fn the_guide_is_complete_and_its_examples_compile() {
     let r = verify(&declarations, false);
     assert!(r.ok, "{}", r.to_human());
 }
+
+#[test]
+fn the_documentation_examples_verify() {
+    let mut seen = 0;
+    for name in ["README.md", "docs/SPEC.md"] {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(name);
+        let text = std::fs::read_to_string(path).unwrap();
+        for part in text.split("```blocks\n").skip(1) {
+            let r = verify(part.split("```").next().unwrap(), true);
+            assert!(r.ok, "{name}: {}", r.to_human());
+            seen += 1;
+        }
+    }
+    assert!(seen >= 2);
+}

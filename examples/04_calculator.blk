@@ -1,0 +1,150 @@
+module demo.calc
+
+enum Token
+    Num(value: Int)
+    Op(symbol: Str)
+    Open
+    Close
+end
+
+enum Expr
+    Lit(value: Int)
+    Bin(op: Str, left: Expr, right: Expr)
+end
+
+type Parsed
+    expr: Expr
+    next: Int
+end
+
+fn is_digit(c: Str) -> Bool
+    return len(c) == 1 and c >= "0" and c <= "9"
+end
+
+fn tokenize(text: Str) -> List[Token] ! Str
+    intent "Split an arithmetic expression into tokens"
+
+    let cs = chars(text)
+    mut out: List[Token] = []
+    mut i = 0
+    while i < len(cs)
+        let c = cs[i]
+        if is_digit(c)
+            mut number = ""
+            while i < len(cs) and is_digit(cs[i])
+                number += cs[i]
+                i += 1
+            end
+            push(inout out, Token.Num(parse_int(number)?))
+            continue
+        elif contains("+-*/", c)
+            push(inout out, Token.Op(c))
+        elif c == "("
+            push(inout out, Token.Open)
+        elif c == ")"
+            push(inout out, Token.Close)
+        elif c != " "
+            return err "unexpected `${c}` at ${i}"
+        end
+        i += 1
+    end
+    return ok out
+end
+
+fn precedence(op: Str) -> Int
+    return if op == "*" or op == "/" then 2 else 1
+end
+
+fn parse_atom(tokens: List[Token], at: Int) -> Parsed ! Str
+    require at >= 0
+
+    match get(tokens, at)
+        case none => err "unexpected end"
+        case some(t) => match t
+            case Token.Num(n) => ok Parsed(expr: Expr.Lit(n), next: at + 1)
+            case Token.Open =>
+                let inner = parse_expr(tokens, at + 1, 1)?
+                if get(tokens, inner.next) != some Token.Close
+                    return err "missing `)`"
+                end
+                return ok inner with (next: inner.next + 1)
+            case _ => err "expected a number at token ${at}"
+        end
+    end
+end
+
+fn parse_expr(tokens: List[Token], at: Int, min_level: Int) -> Parsed ! Str
+    require at >= 0
+
+    mut left = parse_atom(tokens, at)?
+    while true
+        match get(tokens, left.next)
+            case some(t) => match t
+                case Token.Op(op) =>
+                    if precedence(op) < min_level
+                        return ok left
+                    end
+                    let right = parse_expr(tokens, left.next + 1, precedence(op) + 1)?
+                    left = Parsed(expr: Expr.Bin(op, left.expr, right.expr), next: right.next)
+                case _ =>
+                    return ok left
+            end
+            case none =>
+                return ok left
+        end
+    end
+end
+
+fn eval(e: Expr) -> Int ! Str
+    match e
+        case Expr.Lit(v) => ok v
+        case Expr.Bin(op, l, r) =>
+            let a = eval(l)?
+            let b = eval(r)?
+            match op
+                case "+" => ok a + b
+                case "-" => ok a - b
+                case "*" => ok a * b
+                case "/" =>
+                    if b == 0
+                        return err "division by zero"
+                    end
+                    return ok a / b
+                case _ => err "unknown operator `${op}`"
+            end
+    end
+end
+
+test "rejects bad input"
+    assert_eq(calculate("1 / 0"), err "division by zero")
+    assert_eq(calculate("* 2"), err "expected a number at token 0")
+    assert_eq(eval(Expr.Bin("^", Expr.Lit(1), Expr.Lit(2))), err "unknown operator `^`")
+end
+
+fn calculate(text: Str) -> Int ! Str
+    let tokens = tokenize(text)?
+    let parsed = parse_expr(tokens, 0, 1)?
+    if parsed.next != len(tokens)
+        return err "unexpected input after the expression"
+    end
+    return eval(parsed.expr)
+end
+
+fn main() uses io
+    for line in ["1 + 2 * 3", "(8 - 2) / 4", "1 / 0", "2 * (3"]
+        match calculate(line)
+            case ok(value) => println("${line} = ${value}")
+            case err(reason) => println("${line}: ${reason}")
+        end
+    end
+end
+
+test "calculates with precedence"
+    assert_eq(calculate("1 + 2 * 3"), ok 7)
+    assert_eq(calculate("(1 + 2) * 3 - 4 / 2"), ok 7)
+    assert_eq(calculate("10 - 3 - 2"), ok 5)
+    assert is_err(calculate("1 +"))
+    assert is_err(calculate("(1"))
+    assert is_err(calculate("1 2"))
+    assert is_err(calculate("a"))
+end
